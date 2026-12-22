@@ -118,13 +118,16 @@ const ROWS: &[Row] = rows! {
     // 615.71.09, on an RTX 5080 Laptop GPU alone (none of 48,800). Without the flag none of 51,200
     // on the three cards. Not measured: every other version, and an RTX 20 or RTX 30 card on any
     // version older than 620.70.06, so whether the 5080 is clean by its card or by its version is
-    // not known. The range is the whole of the driver until such a card is measured on an older
-    // one, and open at the end, as no fixed driver is known. There no memory is made with the flag
-    // (`floor::Capabilities::buffer_device_address_capture_replay` false).
+    // not known. This fork starts the range at the first measured bad version, 620.70.06
+    // (0x9b118180), on the assumption that the fault is the driver version's: 581.57 (a GTX
+    // 1050 Ti, 200,000 iterations) and 615.71.09 are measured clean, but no RTX 20 or 30 card was
+    // measured on an older driver. Upstream keeps the range over the whole driver until one is,
+    // and it is open at the end here too, as no fixed driver is known. There no memory is made
+    // with the flag (`floor::Capabilities::buffer_device_address_capture_replay` false).
     DriverBug {
         bug: DriverBug::CaptureReplay,
         driver: vk::DriverId::NVIDIA_PROPRIETARY,
-        versions: 0..,
+        versions: 0x9b11_8180..,
         repro: "crates/metal2vulkan-devtools/examples/capture_replay_repro/main.rs",
     },
     // Intel's driver for Windows: while one device of the process lives, no other device of it, of

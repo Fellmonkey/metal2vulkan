@@ -27,16 +27,18 @@ const fn nvidia(major: u32, minor: u32, patch: u32) -> u32 {
 /// open-source (AMDVLK) and proprietary drivers, the linear plane pitch row on RADV and the
 /// capture-replay rows on NVIDIA's proprietary driver and Intel's for Windows, each at every
 /// version, none elsewhere.
-fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
+fn rows_of(driver: vk::DriverId, version: u32) -> Vec<DriverBug> {
     match driver {
-        vk::DriverId::NVIDIA_PROPRIETARY | vk::DriverId::INTEL_PROPRIETARY_WINDOWS => {
-            &[DriverBug::CaptureReplay]
+        // This fork starts the range at the first measured bad version (620.70.06).
+        vk::DriverId::NVIDIA_PROPRIETARY if version >= nvidia(620, 70, 6) => {
+            vec![DriverBug::CaptureReplay]
         }
+        vk::DriverId::INTEL_PROPRIETARY_WINDOWS => vec![DriverBug::CaptureReplay],
         vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::AMD_PROPRIETARY => {
-            &[DriverBug::PipelineLibraries]
+            vec![DriverBug::PipelineLibraries]
         }
-        vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
-        _ => &[],
+        vk::DriverId::MESA_RADV => vec![DriverBug::LinearPlanePitch],
+        _ => Vec::new(),
     }
 }
 
@@ -46,9 +48,10 @@ fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
 /// The linear plane pitch row applies to RADV at Mesa 26.3.2, where its repro ran, and at every
 /// version below and past it, its range being open, and to no other driver ID: not AMDVLK's or
 /// AMD's proprietary driver's, which drive the same cards.
-/// The capture-replay row applies to NVIDIA's proprietary driver at 620.70.06 and 620.85.02, where
-/// its repro read wrong, and at every version below and past them, its range being open at both
-/// ends, and not to NVK's ID, which drives the same cards; and to Intel's driver for Windows, where
+/// The capture-replay row applies to NVIDIA's proprietary driver from 620.70.06, the first measured
+/// bad version, and at every version past it (this fork's assumption: 581.57 and 615.71.09 were
+/// measured clean, but no affected card was measured below 620.70.06), its range being open at the
+/// end, and not at older versions nor to NVK's ID, which drives the same cards; and to Intel's driver for Windows, where
 /// its other repro made no buffer on a second device, at every version, and not to ANV's ID, which
 /// drives the same cards under Linux.
 #[test]
@@ -64,6 +67,7 @@ fn each_row_applies_to_its_own_driver_alone() {
         MESA_26_3_2,
         MESA_26_3_2 + 1,
         vk::make_api_version(0, 27, 0, 0),
+        nvidia(581, 57, 0),
         nvidia(615, 71, 9),
         nvidia(620, 70, 6),
         nvidia(620, 85, 2),
@@ -82,7 +86,11 @@ fn each_row_applies_to_its_own_driver_alone() {
         {
             let bugs = applying_to(driver, version);
             let id = driver.as_raw();
-            assert_eq!(bugs, rows_of(driver), "driver ID {id} at {version:#x}");
+            assert_eq!(
+                bugs,
+                rows_of(driver, version),
+                "driver ID {id} at {version:#x}"
+            );
         }
     }
 }
@@ -181,7 +189,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
         );
         assert_eq!(
             capabilities.driver_bugs,
-            rows_of(driver.driver_id),
+            rows_of(driver.driver_id, version),
             "{name}: driver ID {} at {version:#x}",
             driver.driver_id.as_raw()
         );
