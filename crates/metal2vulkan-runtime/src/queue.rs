@@ -1,12 +1,11 @@
 //! Command queues: Metal's bound on a queue's uncompleted command buffers, and abandoning a queue.
 
-use crate::command::CommandBuffer;
+use crate::command::{CommandBuffer, Gpu};
 use crate::counters::{Counters, Gauge};
 use crate::device::{lock, Core, Device};
 use crate::error::{Error, Refusal};
 use crate::fault::Recent;
-use crate::kept::Objects;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 /// `MTLCommandQueue`: one FIFO on the submit thread. Every queue submits to the device's one
@@ -35,7 +34,7 @@ pub(crate) struct QueueInner {
     pub(crate) last_scheduled: AtomicU64,
     /// The GPU run, in nanoseconds, its next command buffer is expected to take
     /// ([`expected_run`](Self::expected_run)); `u64::MAX` before one of its command buffers
-    /// retired with its GPU times.
+    /// retired with its GPU times or was committed untimed.
     run: AtomicU64,
     /// Its command buffers retired with their GPU times ([`retired`](Self::retired)).
     retired: AtomicU64,
@@ -47,16 +46,30 @@ pub(crate) struct QueueInner {
     pub(crate) number: u64,
     /// Its last command buffers committed, for a lost device's fault report.
     pub(crate) recent: Recent,
+    /// One of its scheduled handlers was handed to the completion side, or one of its handlers runs
+    /// (`crate::complete`'s lines): a command buffer scheduled meanwhile stays `Committed` until its
+    /// place in the line, as Metal's does.
+    pub(crate) in_line: AtomicBool,
 }
 
-/// A queue's live command buffers: those made and not yet retired, and the kept-object lists
-/// of retired ones, empty, with their capacity, each in the allocation it came in
-/// (`crate::kept::Objects`): together at most the queue's maximum, since each list is a live
-/// command buffer's or one retired since.
+/// The most records of retired command buffers a queue keeps for its next ones, whatever its
+/// maximum: as many as `newCommandQueue` lets live at once, so such a queue makes one a place.
+const RECORDS_KEPT: usize = 64;
+
+/// A queue's live command buffers: those made and not yet retired, and the records of retired
+/// ones, emptied with their lists' room, each in the allocation it came in ([`Gpu`]): at most
+/// [`RECORDS_KEPT`], and with the live ones at most the queue's maximum, since a command buffer
+/// made takes one where there is one.
 struct Live {
     count: u32,
-    objects: Vec<Objects>,
+    records: Vec<Emptied>,
+    /// For the device tests: the threads waiting for a place.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    waiting: u32,
 }
+
+/// A retired command buffer's record, emptied ([`Gpu`]).
+struct Emptied(Box<Gpu>);
 
 impl Device {
     /// `newCommandQueueWithMaxCommandBufferCount:`; `newCommandQueue` is this call with 64.
@@ -78,7 +91,9 @@ impl Device {
                 max: max_command_buffer_count,
                 live: Mutex::new(Live {
                     count: 0,
-                    objects: Vec::new(),
+                    records: Vec::new(),
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    waiting: 0,
                 }),
                 room: Condvar::new(),
                 last_end: AtomicU64::new(0),
@@ -89,6 +104,7 @@ impl Device {
                 core: Arc::downgrade(core),
                 number,
                 recent: Recent::default(),
+                in_line: AtomicBool::new(false),
             })
         });
         Ok(CommandQueue {
@@ -100,13 +116,43 @@ impl Device {
 
 impl CommandQueue {
     /// `commandBuffer`: waits, as Metal does, while the queue's maximum count of its command
-    /// buffers are made and not yet completed. `commandBufferWithUnretainedReferences` is the same
-    /// call: what a command buffer keeps is one reference per object it uses.
+    /// buffers are made and not yet completed, or until [`Device::quiesce`], which ends the wait.
+    /// `commandBufferWithUnretainedReferences` is the same call: what a command buffer keeps is one
+    /// reference per object it uses. A completed command buffer's place comes free as it retires,
+    /// behind the completed handlers and listeners of any queue that run before it.
     ///
     /// Err: [`Error::Quiesced`]; [`Refusal::WaitOnOwnThread`] in a handler or a listener of its
     /// device where the queue's maximum count are made and not yet completed.
     pub fn command_buffer(&self) -> Result<CommandBuffer, Error> {
+        self.make(true)
+    }
+
+    /// [`command_buffer`](Self::command_buffer), made without its two GPU timestamps, for a
+    /// caller that reads no GPU time of it. No Metal counterpart: Metal reports the GPU times of
+    /// every command buffer, and has no way to ask for one without.
+    ///
+    /// It takes no timestamp queries and records none. Its
+    /// [`gpu_start_time`](CommandBuffer::gpu_start_time) and
+    /// [`gpu_end_time`](CommandBuffer::gpu_end_time) read 0, as those of a command buffer the
+    /// device has no queries left for, and
+    /// [`Metrics::untimed_command_buffers`](crate::Metrics::untimed_command_buffers) counts it; one
+    /// with nothing for the GPU has the times of any other such command buffer. All else is as
+    /// for any command buffer, but for what the runtime itself reads from the times: how long its
+    /// queue's command buffers run, by which it joins short ones into one submission. These count
+    /// at the run the queue last learned from timed ones, or at 4 ms each where it has learned
+    /// none, and at most four join a submission while no timed one of the queue retires, where
+    /// up to sixteen short timed ones do. And, on a device lost without a failed call, that the work
+    /// never ran (the runtime's README, Known gaps).
+    ///
+    /// Err: as [`command_buffer`](Self::command_buffer).
+    pub fn untimed_command_buffer(&self) -> Result<CommandBuffer, Error> {
+        self.make(false)
+    }
+
+    /// A command buffer, `timed` or without its GPU timestamps.
+    fn make(&self, timed: bool) -> Result<CommandBuffer, Error> {
         let core = self.device.core();
+        let mut waits = false;
         let mut live = lock(&self.inner.live);
         loop {
             if core.closed() {
@@ -115,23 +161,38 @@ impl CommandQueue {
             if live.count < self.inner.max {
                 break;
             }
-            if crate::device::on_handler_thread(core) {
+            if crate::complete::inside_one_of(&self.inner) {
                 return Err(Error::Refused(Refusal::WaitOnOwnThread));
+            }
+            if !std::mem::replace(&mut waits, true) {
+                drop(live);
+                crate::complete::waits_inside();
+                live = lock(&self.inner.live);
+                continue;
+            }
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            {
+                live.waiting += 1;
             }
             live = self
                 .inner
                 .room
                 .wait(live)
                 .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            {
+                live.waiting -= 1;
+            }
         }
         live.count += 1;
-        let kept = live.objects.pop().unwrap_or_default();
+        let record = (live.records.pop()).map_or_else(Box::default, |record| record.0);
         drop(live);
         core.counters.rise(Gauge::CommandBuffers);
         Ok(CommandBuffer::new(
             Arc::clone(&self.inner),
             self.device.clone(),
-            kept,
+            record,
+            timed,
         ))
     }
 
@@ -163,6 +224,21 @@ impl CommandQueue {
         }
     }
 
+    /// For the device tests: its command buffers made and not yet retired, and the emptied records
+    /// it keeps for its next ones.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn live_for_test(&self) -> (u32, usize) {
+        let live = lock(&self.inner.live);
+        (live.count, live.records.len())
+    }
+
+    /// For the device tests: the threads waiting in [`command_buffer`](Self::command_buffer) for a
+    /// place.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn waiting_for_test(&self) -> u32 {
+        lock(&self.inner.live).waiting
+    }
+
     /// No Metal counterpart: the device the queue was made on.
     pub fn device(&self) -> &Device {
         &self.device
@@ -172,7 +248,7 @@ impl CommandQueue {
 impl QueueInner {
     /// The GPU run, in nanoseconds, its next command buffer is expected to take: its command
     /// buffers' own, by their timestamps, as each retires ([`ran`](Self::ran)); None before one
-    /// retired with its GPU times.
+    /// retired with its GPU times or was committed untimed ([`unmeasured`](Self::unmeasured)).
     pub(crate) fn expected_run(&self) -> Option<u64> {
         Some(self.run.load(Ordering::Relaxed)).filter(|&run| run != u64::MAX)
     }
@@ -193,6 +269,14 @@ impl QueueInner {
         self.retired.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// One of its command buffers is committed untimed, so its retirement tells no run: where none
+    /// is known, the queue expects [`UNMEASURED_RUN`](crate::submit::UNMEASURED_RUN) until one
+    /// is, so its untimed command buffers join groups too.
+    pub(crate) fn unmeasured(&self) {
+        let (none, run) = (u64::MAX, crate::submit::UNMEASURED_RUN);
+        let _ = (self.run).compare_exchange(none, run, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
     /// How many of its command buffers retired with their GPU times: a group counts its joins
     /// since the last ([`UNSEEN_JOINS`](crate::submit::UNSEEN_JOINS)).
     pub(crate) fn retired(&self) -> u64 {
@@ -209,17 +293,32 @@ impl QueueInner {
         self.core.upgrade()
     }
 
+    /// The device closed: every thread waiting in [`CommandQueue::command_buffer`] for a place
+    /// looks again, and finds it so. The lock is taken once, so one that read the device open is
+    /// asleep by the wake.
+    pub(crate) fn wake_waiters(&self) {
+        drop(lock(&self.live));
+        self.room.notify_all();
+    }
+
     /// A command buffer of the queue retired, or was dropped uncommitted: its place goes back,
-    /// and `kept`, its kept-object lists emptied, for the next command buffer made. Its gauge
-    /// falls first, so a command buffer made in the freed place never reads one more live than
-    /// the queue holds.
-    pub(crate) fn release(&self, kept: Objects) {
+    /// and `record`, emptied, for the next command buffer made, or is freed, outside the lock, where
+    /// the queue keeps [`RECORDS_KEPT`] already. Its gauge falls first, so a command
+    /// buffer made in the freed place never reads one more live than the queue holds.
+    pub(crate) fn release(&self, record: Box<Gpu>) {
         self.counters.fall(Gauge::CommandBuffers);
         let mut live = lock(&self.live);
         live.count -= 1;
-        live.objects.push(kept);
+        let spare = match live.records.len() < RECORDS_KEPT {
+            true => {
+                live.records.push(Emptied(record));
+                None
+            }
+            false => Some(record),
+        };
         drop(live);
         self.room.notify_one();
+        drop(spare);
     }
 }
 

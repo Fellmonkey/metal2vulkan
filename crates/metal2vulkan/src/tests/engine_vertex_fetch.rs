@@ -4,7 +4,7 @@
 //! `half2`, `ushort2`, `uchar4`). Compiled under projections that pull them from source buffers
 //! with each step (per vertex, per instance at rates 1 and 3, constant), the module passes L3
 //! (`spirv-val` and requirements within the profile) on every committed profile it compiles on,
-//! and the artifact states what the binder must supply: each source buffer's address and bounds,
+//! and the artifact states what the consumer must supply: each source buffer's address and bounds,
 //! the stride push fields, the base instance by builtin or push field by the profile's
 //! `shaderDrawParameters`, and the runtime facts. A source buffer that is also the
 //! function's `scale` argument shares the argument's slot, widened to `Whole`; a source buffer is
@@ -12,8 +12,6 @@
 //! on the CPU interpreter in `lower::stage_io::fetch`'s unit tests; whole vertex functions run on
 //! it here to show the fetch precedes the body's writes, which may then reach a shared slot. No GPU
 //! is used.
-//!
-//! `llvm-as` assembles the fixture; a missing tool skips visibly.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,18 +26,15 @@ use crate::pipeline::compile::{compile_bitcode, EntryRef};
 use crate::pipeline::descriptor::{
     VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{
     AccessSet, BufferForm, BufferSlot, PushLoc, SlotInterface, Window,
 };
 use crate::pipeline::link::vertex::{vertex_fetch_projection, vertex_fetch_projection_for};
-use crate::pipeline::link::{link, LinkInputs};
 use crate::pipeline::lower_inputs::{LoweringInputs, VertexFetch, VertexFetchProjection};
-use crate::pipeline::relocate::relocate;
 use crate::pipeline::stage_io::{IoNumeric, PulledInput, StageBuiltin};
 use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
-    engine_dir, llvm_assemble, meter, profile, typed_module_with, AssembleError, Scratch,
+    check_alone, engine_dir, llvm_assemble, llvm_assemble_text, meter, profile, typed_module_with,
 };
 use crate::spirv::interp::{Buffer, Config, Resources};
 use crate::spirv::testing::check_words_valid;
@@ -48,19 +43,8 @@ use crate::vk;
 const PROFILES: [&str; 2] = ["moltenvk-m3", "runtime-floor"];
 const ENTRY: &str = "stage_io_vertex";
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("stage_io.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected stage_io.ll: {why}"),
-    }
-}
-
-fn prof(stem: &str) -> DeviceProfile {
-    profile(stem).expect("committed profile")
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("stage_io.ll"))
 }
 
 fn inputs(proj: VertexFetchProjection) -> LoweringInputs {
@@ -196,28 +180,18 @@ fn bindings_of(a: &FunctionArtifact, b: u32) -> Vec<vk::DescriptorType> {
         .collect()
 }
 
-/// Relocate `a` under the numbering link gives it alone and run L3.
-fn validate(a: &FunctionArtifact, p: &DeviceProfile) {
-    let t = link(&[a], &LinkInputs::standalone(), p)
-        .unwrap_or_else(|e| panic!("link: {e}"))
-        .table;
-    let words = relocate(a, &t).expect("relocate");
-    check_words_valid(&words, &a.requirements, p).unwrap_or_else(|e| panic!("L3: {e}"));
-}
-
 /// Every step compiles and validates on every profile, and the artifact carries the slots, push
-/// fields, facts, and builtins the fetch reads: each source buffer read whole at its device address.
+/// fields and builtins the fetch reads: each source buffer read whole at its device address.
 #[test]
 fn pulled_attributes_compile_and_state_their_inputs() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     for stem in PROFILES {
-        let p = prof(stem);
-        let draw = p.fields().draw_parameters;
+        let p = profile(stem).expect("profile");
         for rate in [1u32, 3] {
             let what = format!("{stem} rate {rate}");
             let a =
                 compile_with(&bc, &p, all_pulled(rate)).unwrap_or_else(|e| panic!("{what}: {e}"));
-            validate(&a, &p);
+            check_alone(&a, &p);
             let io = &a.interface.io;
             assert_eq!(indices(&io.pulled), [0, 1, 4, 7], "{what}");
             assert!(
@@ -242,26 +216,10 @@ fn pulled_attributes_compile_and_state_their_inputs() {
             assert!(placed(&a, PushField::VertexBufferStride(0)), "{what}");
             assert!(placed(&a, PushField::VertexBufferStride(2)), "{what}");
             assert!(!placed(&a, PushField::VertexBufferStride(3)), "{what}");
-            for attr in [0, 1, 4, 7] {
-                assert!(
-                    a.facts.contains(&RuntimeFact::VertexFetch { attr }),
-                    "{what}"
-                );
-            }
             let divided = rate > 1;
             assert_eq!(
-                a.facts.contains(&RuntimeFact::BaseVertexInstance),
-                divided,
-                "{what}"
-            );
-            assert_eq!(
-                placed(&a, PushField::BaseVertexInstance),
-                divided && !draw,
-                "{what}"
-            );
-            assert_eq!(
                 io.builtins.contains(&StageBuiltin::BaseInstance),
-                divided && draw,
+                divided,
                 "{what}"
             );
             assert!(io.builtins.contains(&StageBuiltin::VertexIndex), "{what}");
@@ -270,48 +228,47 @@ fn pulled_attributes_compile_and_state_their_inputs() {
     }
 }
 
-/// A float format read into an integer attribute is not a conversion whose Metal meaning is
-/// established: refused, never guessed, by the one projection and again by the pulled fetch for a
-/// hand-built projection. A 32-bit integer format read into a float attribute is an invalid
-/// descriptor naming the attribute, as Metal refuses its pipeline, by both; a tessellation step is
-/// refused too.
+/// A float format read into an integer attribute is an invalid descriptor naming the attribute, as
+/// Metal refuses its pipeline, by the one projection and again by the pulled fetch for a hand-built
+/// projection; a tessellation step is refused too. A 32-bit integer format read into a float
+/// attribute is pulled, converted in the shader and passes L3.
 #[test]
-fn unestablished_conversions_are_refused() {
-    let p = prof("moltenvk-m3");
+fn a_float_format_into_an_integer_attribute_is_refused_and_a_wide_integer_one_converts() {
+    let p = profile("moltenvk-m3").expect("profile");
     use VertexStepFunction as S;
-    let refused = Error::from(crate::error::Unsupported::stage_io(
-        crate::error::StageIoCause::AttributeClass,
-    ));
     let invalid = |attribute| {
         Error::InvalidDescriptor(crate::error::DescriptorError::VertexAttribute { attribute })
     };
-    for (attr, format, want) in [
-        (4, VertexFormat::Half2, refused.clone()),
-        (0, VertexFormat::UInt3, invalid(0)),
-        (1, VertexFormat::Int2, invalid(1)),
+    let bc = fixture();
+    for (attr, format) in [
+        (4, VertexFormat::Half2),
+        (0, VertexFormat::UInt3),
+        (1, VertexFormat::Int2),
     ] {
         let mut desc = VertexDescriptor::new();
         desc.layouts.insert(0, layout(S::PerVertex, 1));
         desc.attributes
             .insert(attr, VertexAttributeDescriptor::new(format, 0, 0));
         let classes = BTreeMap::from([(attr, classes()[&attr])]);
-        assert_eq!(
-            vertex_fetch_projection(Some(&desc), &classes, &p),
-            Err(want),
-            "{format:?}"
-        );
+        let got = vertex_fetch_projection(Some(&desc), &classes, &p);
+        if format == VertexFormat::Half2 {
+            assert_eq!(got, Err(invalid(attr)), "{format:?}");
+            continue;
+        }
+        let fetch = pulled(format, 0, 0, S::PerVertex, 1);
+        let mut want = VertexFetchProjection::new();
+        want.attributes.insert(attr, fetch);
+        assert_eq!(got, Ok(want), "{format:?}");
+        let mut every = all_pulled(1);
+        every.attributes.insert(attr, fetch);
+        let a = compile_with(&bc, &p, every).unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        check_alone(&a, &p);
     }
-    let Some(bc) = fixture() else { return };
     for (attr, fetch, want) in [
         (
             4,
             pulled(VertexFormat::Half2, 0, 0, S::PerVertex, 1),
-            refused.clone(),
-        ),
-        (
-            0,
-            pulled(VertexFormat::UInt3, 0, 0, S::PerVertex, 1),
-            invalid(0),
+            invalid(4),
         ),
         (
             0,
@@ -340,7 +297,7 @@ fn unestablished_conversions_are_refused() {
 /// Both projections compile and pass L3.
 #[test]
 fn integer_formats_feed_float_attributes() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     use VertexStepFunction as S;
     let mut desc = VertexDescriptor::new();
     desc.layouts.insert(0, layout(S::PerVertex, 1));
@@ -367,7 +324,7 @@ fn integer_formats_feed_float_attributes() {
         );
     }
     for stem in PROFILES {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         let missing: Vec<_> = scaled
             .into_iter()
             .filter(|&(_, f)| !p.supports_format(f, FormatUsage::VertexBuffer))
@@ -390,7 +347,7 @@ fn integer_formats_feed_float_attributes() {
                 assert_eq!(proj.attributes[&attr], want, "{what} attribute {attr}");
             }
             let a = compile_with(&bc, &p, proj).unwrap_or_else(|e| panic!("{what}: {e}"));
-            validate(&a, &p);
+            check_alone(&a, &p);
             assert_eq!(indices(&a.interface.io.pulled), pulled, "{what}");
         }
     }
@@ -401,9 +358,9 @@ fn integer_formats_feed_float_attributes() {
 /// `Bounded` window), read-only, with the address the fetch reads.
 #[test]
 fn a_source_buffer_shares_its_arguments_slot() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     for stem in PROFILES {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         let alone = compile_with(&bc, &p, all_pulled(1)).unwrap_or_else(|e| panic!("{stem}: {e}"));
         let scale = buffer_slot(&alone, 1).expect("scale's slot");
         assert!(
@@ -414,7 +371,7 @@ fn a_source_buffer_shares_its_arguments_slot() {
             let what = format!("{stem} rate {rate}");
             let a = compile_with(&bc, &p, shared_pulled(rate))
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
-            validate(&a, &p);
+            check_alone(&a, &p);
             let s = buffer_slot(&a, 1);
             assert!(
                 s.is_some_and(|s| s.access == AccessSet::READ
@@ -476,23 +433,6 @@ attributes #0 = {{ nounwind }}
 /// [`probe_with`] without declarations.
 fn probe(ptr_attrs: &str, access: &str, body: &str) -> String {
     probe_with(ptr_attrs, access, body, "")
-}
-
-/// `text` assembled by `llvm-as` from a scratch file removed at once.
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
-    let scratch = Scratch::new(&format!("m2v-vertex-fetch-{name}"));
-    let dir = scratch.path();
-    let ll = dir.join("probe.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
 }
 
 /// The projection pulling `probe`'s attribute 0 per vertex, a `float4` at offset 0, from buffer
@@ -574,17 +514,12 @@ const ATOMIC_DECL: &str =
 /// `vertexPipelineStoresAndAtomics` (the others refuse the store by name, as alone).
 #[test]
 fn a_written_or_atomic_argument_shares_its_slot() {
-    let (Some(write), Some(atomic)) = (
-        assemble_text("write", &probe("", "air.read_write", OVERWRITE)),
-        assemble_text(
-            "atomic",
-            &probe_with("", "air.read_write", ATOMIC_ADD, ATOMIC_DECL),
-        ),
-    ) else {
-        return;
-    };
+    let (write, atomic) = (
+        llvm_assemble_text(&probe("", "air.read_write", OVERWRITE)),
+        llvm_assemble_text(&probe_with("", "air.read_write", ATOMIC_ADD, ATOMIC_DECL)),
+    );
     for stem in PROFILES {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         for (name, bc) in [("write", &write), ("atomic", &atomic)] {
             for (how, i) in probe_inputs() {
                 let what = format!("{stem} {name} {how}");
@@ -599,7 +534,7 @@ fn a_written_or_atomic_argument_shares_its_slot() {
                     continue;
                 }
                 let a = r.unwrap_or_else(|e| panic!("{what}: {e}"));
-                validate(&a, &p);
+                check_alone(&a, &p);
                 let s = buffer_slot(&a, 1).expect("buf's slot");
                 assert!(s.access.write, "{what}: {s:?}");
                 if how == "alone" {
@@ -636,15 +571,13 @@ fn a_far_argument_is_not_shared() {
     };
     let far = read_at((1 << 32) + 16);
     let near = read_at((1 << 32) - 4);
-    let (Some(far), Some(near)) = (assemble_text("far", &far), assemble_text("near", &near)) else {
-        return;
-    };
+    let (far, near) = (llvm_assemble_text(&far), llvm_assemble_text(&near));
     for stem in PROFILES {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         for (how, r) in probe_compiles(&far, &p) {
             let what = format!("{stem} far {how}");
             match (how, r) {
-                ("alone", Ok(a)) => validate(&a, &p),
+                ("alone", Ok(a)) => check_alone(&a, &p),
                 (_, Err(Error::Unsupported(u))) if how != "alone" => {
                     assert_eq!(u.feature, Feature::Lowering(LowerFamily::StageIo), "{what}");
                     assert_eq!(u.needs, Needs::NotImplemented, "{what}");
@@ -662,7 +595,7 @@ fn a_far_argument_is_not_shared() {
         for (how, r) in probe_compiles(&near, &p) {
             let what = format!("{stem} near {how}");
             let a = r.unwrap_or_else(|e| panic!("{what}: {e}"));
-            validate(&a, &p);
+            check_alone(&a, &p);
             if how != "alone" {
                 let s = buffer_slot(&a, 1);
                 assert!(
@@ -678,23 +611,10 @@ fn a_far_argument_is_not_shared() {
 
 /// The push bytes of `plan`: zero bind residuals and the stride.
 fn push_bytes(plan: &Plan) -> Vec<u8> {
-    let mut out = vec![0u8; 128];
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            panic!("{:?} spilled to the ArgumentTable", f.field);
-        };
-        let at = offset as usize;
-        match f.field {
-            PushField::SlotBindOffset(_) => {}
-            PushField::VertexBufferStride(_) => {
-                out[at..at + 4].copy_from_slice(&STRIDE.to_le_bytes())
-            }
-            // Filled for the buffers bound (`identity_harness::bind_plan`).
-            field if super::identity_harness::fills(field) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
-    out
+    super::identity_harness::push_block(plan, |field| match field {
+        PushField::VertexBufferStride(_) => Some(STRIDE.to_le_bytes().to_vec()),
+        _ => None,
+    })
 }
 
 /// The device address of the interpreter's allocation the source buffer and `buf` are bound to.
@@ -745,14 +665,7 @@ fn a_label_pipeline_reads_its_integer_attribute_as_float() {
     use crate::pipeline::{
         ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
     };
-    let bc = match llvm_assemble(&engine_dir().join("dsx_int_attributes.ll")) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the fixture: {why}"),
-    };
+    let bc = llvm_assemble(&engine_dir().join("dsx_int_attributes.ll"));
     let library = Library::from_air(&bc).expect("library");
     let function = |name: &str| {
         StageSource::Function(FunctionDescriptor::new(
@@ -795,8 +708,7 @@ fn a_label_pipeline_reads_its_integer_attribute_as_float() {
         "intel-irisxe-rplp-anv",
         "lavapipe",
     ];
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     let mut stems: Vec<String> = std::fs::read_dir(&dir)
         .expect("profiles")
         .filter_map(|e| {
@@ -821,7 +733,7 @@ fn a_label_pipeline_reads_its_integer_attribute_as_float() {
         let dev = Device::from_queries(desc).expect("device");
         let p = match dev.compile_render_pipeline(&d, &Budget::standard()) {
             Ok(p) => p,
-            // A device without the depth and stencil format (roadmap-2022).
+            // A device without the depth and stencil format (`runtime-floor`).
             Err(Error::Unsupported(u)) if u.feature == Feature::Format => {
                 assert!(
                     !dev.profile().supports_format(
@@ -875,20 +787,15 @@ fn a_label_pipeline_reads_its_integer_attribute_as_float() {
 fn the_fetch_reads_the_attribute_before_the_body_writes() {
     use super::engine_word_phases::{bounds_word, slot_word, ZERO_UNMAPPED};
     use crate::spirv::interp::run;
-    let (Some(write), Some(atomic), Some(branched)) = (
-        assemble_text("pre-write", &probe("", "air.read_write", OVERWRITE)),
-        assemble_text(
-            "pre-atomic",
-            &probe_with("", "air.read_write", ATOMIC_ADD, ATOMIC_DECL),
-        ),
-        assemble_text("pre-branch", &probe("", "air.read_write", BRANCHED)),
-    ) else {
-        return;
-    };
+    let (write, atomic, branched) = (
+        llvm_assemble_text(&probe("", "air.read_write", OVERWRITE)),
+        llvm_assemble_text(&probe_with("", "air.read_write", ATOMIC_ADD, ATOMIC_DECL)),
+        llvm_assemble_text(&probe("", "air.read_write", BRANCHED)),
+    );
     let one = 1.0f32.to_bits();
     let mut ran = 0;
     for stem in PROFILES {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         if !p.fields().leaf.vertex_stores_and_atomics {
             continue;
         }
@@ -903,7 +810,7 @@ fn the_fetch_reads_the_attribute_before_the_body_writes() {
                 let i = inputs(probe_projection(source));
                 let a = compile_inputs_of(bc, "probe", &p, &i)
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
-                validate(&a, &p);
+                check_alone(&a, &p);
                 let (plan, m) = typed_module_with(bc, "probe", &p, &i)
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 // Every buffer slot is the allocation, bound at its start.
@@ -980,14 +887,7 @@ fn a_fixed_function_vertex_attribute_keeps_the_words_the_device_delivers() {
     use crate::pipeline::artifact::PrecisionNote;
     use crate::pipeline::sym::VaryingKey;
     use crate::spirv::interp::run_with_inputs;
-    let bc = match llvm_assemble(&engine_dir().join("dsx_int_attributes.ll")) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the fixture: {why}"),
-    };
+    let bc = llvm_assemble(&engine_dir().join("dsx_int_attributes.ll"));
     // The words a device's fixed-function input delivers: three NaN payloads of either sign, an
     // infinity, a subnormal, a zero and a finite value.
     let delivered = [
@@ -1007,7 +907,7 @@ fn a_fixed_function_vertex_attribute_keeps_the_words_the_device_delivers() {
         "nvidia-rtx5080-laptop",
         "lavapipe",
     ] {
-        let p = prof(stem);
+        let p = profile(stem).expect("profile");
         if !p.fields().leaf.vertex_stores_and_atomics {
             continue;
         }
@@ -1035,7 +935,7 @@ fn a_fixed_function_vertex_attribute_keeps_the_words_the_device_delivers() {
             let i = inputs(proj);
             let a = compile_inputs_of(&bc, "int_attribute_to_float4", &p, &i)
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
-            validate(&a, &p);
+            check_alone(&a, &p);
             assert!(
                 !a.precision.contains(&PrecisionNote::DeviceNanEncoding),
                 "{what}: the module records nothing of the format: {:?}",

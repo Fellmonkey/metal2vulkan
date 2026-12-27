@@ -52,7 +52,7 @@ use crate::values::StoreAction;
 use metal2vulkan::metal::{BlendFactor as F, BlendOperation as O, ColorWriteMask, PixelFormat};
 
 use super::extended_range_targets::{
-    blend_notices, codes_and_padding, fixture, fixture_inputs, half_bits, not_read, padding_apart,
+    blend_notices, codes_and_padding, fixture, fixture_inputs, half_bits, padding_apart,
     padding_layout, program, shader_refs, shape, texel_layout, Format, FILLS, FILL_FLOAT,
     FILL_HALF, FORMATS, VERTEX,
 };
@@ -150,9 +150,8 @@ fn fill(pipeline: Handle, values: Handle, extent: Handle) -> [RenderStep; 4] {
     ]
 }
 
-/// The notice every case of the family may announce, with the reason it cannot loosen a code:
-/// `half-output-fast-math-blend` (the fixture is a fast-math module whose `half4` fill a pipeline
-/// stores). Every value still compares exactly.
+/// The notice of a pipeline that stores the fixture's `half4` fill, `half-output-fast-math-blend`
+/// (the fixture is a fast-math module). It loosens no code: every value still compares exactly.
 fn notices() -> Vec<Allowance> {
     vec![crate::replay::notice_allowance(
         Degradation::HalfOutputFastMathBlend.code(),
@@ -331,10 +330,10 @@ impl Case for GamutDraw {
         MetalSource::Run
     }
 
-    /// The family's notices, and a `BGRA10_XR` target's blend of its codes (`blend_notices`):
+    /// A `half4` fill's notice, and a `BGRA10_XR` target's blend of its codes (`blend_notices`):
     /// every texel compares exactly.
     fn allowances(&self) -> Vec<Allowance> {
-        let mut allowances = notices();
+        let mut allowances = if self.half { notices() } else { Vec::new() };
         allowances.extend(blend_notices(self.format.format, Some(&self.blend)));
         allowances
     }
@@ -372,10 +371,7 @@ impl Case for GamutDraw {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let colors = self.colors();
         let pipeline = made(
             sites,
@@ -592,10 +588,7 @@ impl Case for UnwrittenDraw {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let (plain, blended) = (self.plain_colors(), self.blended_colors());
         let first = made(
             sites,
@@ -800,10 +793,7 @@ impl Case for MaskedDraw {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let (plain, masked) = (self.plain_colors(), self.masked_colors());
         let first = made(
             sites,

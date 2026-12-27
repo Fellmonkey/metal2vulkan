@@ -1,7 +1,6 @@
 //! Typed SPIR-V 1.5 IR, builder, verifier, requirement derivation, serializer.
 
-// Panic-lint policy for the new core: product code in this tree may not unwrap or index unchecked;
-// tests are exempt.
+// Panic-lint policy: product code in this tree may not unwrap or index unchecked; tests are exempt.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::indexing_slicing))]
 
 pub mod builder;
@@ -18,6 +17,8 @@ pub mod ir;
 pub mod requirements;
 pub mod roll;
 pub mod serialize;
+pub mod share;
+pub mod sink;
 pub mod specialize;
 // Test support for the crate's own tests.
 #[cfg(test)]

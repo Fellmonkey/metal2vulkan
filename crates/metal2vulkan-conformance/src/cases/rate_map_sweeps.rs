@@ -71,7 +71,7 @@
 //! zero screen extent.
 
 use crate::case::{
-    made, Abort, Case, CoordinateProbe, Input, MappedCoordinates, MetalSource, RateMapForm,
+    made, Abort, Case, CoordinateProbe, Field, Input, MappedCoordinates, MetalSource, RateMapForm,
     RateMapLayer, RateMapRequest, Side,
 };
 use crate::rate_map_space as space;
@@ -99,6 +99,11 @@ pub const FORMS: &str = "rate-map-descriptor-forms";
 /// The descriptor forms again, over a screen with a zero axis: the crossing neither the forms walk
 /// nor `rate-map-zero-screen-width` reaches (the module docs).
 pub const DEGENERATE_FORMS: &str = "rate-map-degenerate-form-sweep";
+
+/// The layer descriptor's forms: its samples written through their storage or by subscript, its
+/// sample count and the descriptor's screen size set after the fact, over layers of several
+/// samples an axis.
+pub const SAMPLE_FORMS: &str = "rate-map-layer-descriptor-forms";
 
 /// The three screens with a zero axis, which are the whole of the degenerate space: a zero width, a
 /// zero height, and both.
@@ -144,6 +149,8 @@ enum Walk {
     Forms,
     /// The descriptor's construction forms again, over each screen with a zero axis.
     DegenerateForms,
+    /// The forms of a layer's samples and of the screen size, beside the control route.
+    SampleForms,
 }
 
 /// One sweep of the space.
@@ -178,6 +185,10 @@ pub fn all() -> Vec<RateMapSweep> {
         RateMapSweep {
             name: DEGENERATE_FORMS,
             walk: Walk::DegenerateForms,
+        },
+        RateMapSweep {
+            name: SAMPLE_FORMS,
+            walk: Walk::SampleForms,
         },
     ]
 }
@@ -306,6 +317,31 @@ impl Walk {
                 }
                 out
             }
+            // Two layers of three samples by two, no two samples of an axis alike, so a sample
+            // written at another index or an axis taken for the other compiles another map. The
+            // vertical axis is one for both layers, as the compile keeps one.
+            Walk::SampleForms => {
+                let layers =
+                    [[1.0, 0.25, 0.75], [0.25, 0.75, 0.5]].map(|horizontal| RateMapLayer {
+                        horizontal: horizontal.to_vec(),
+                        vertical: vec![0.5, 1.0],
+                    });
+                [
+                    RateMapForm::ScreenSizeThenSetLayer,
+                    RateMapForm::SampleStorage,
+                    RateMapForm::SampleSubscripts,
+                    RateMapForm::SampleCountSet,
+                    RateMapForm::ScreenSizeSet,
+                ]
+                .into_iter()
+                .map(|form| Point {
+                    at: form.at().to_owned(),
+                    screen: [space::SWEEP_EXTENT, space::SWEEP_EXTENT],
+                    layers: layers.to_vec(),
+                    form,
+                })
+                .collect()
+            }
         }
     }
 }
@@ -348,9 +384,11 @@ impl Point {
     /// [`crate::cases::rate_maps`] gives of the parameter buffer's length: a side that derived a
     /// different extent has already diverged at `physical_sizes`, and feeding it the other side's
     /// number would hide that behind a second difference.
-    fn probes(&self, physical: &[[u64; 3]]) -> Vec<CoordinateProbe> {
+    fn probes(&self, physical: &[Field<[u64; 3]>]) -> Vec<CoordinateProbe> {
         let mut out = Vec::new();
         for (layer, extent) in physical.iter().enumerate() {
+            // A layer inside the map's count, so a side always has its size.
+            let extent = extent.as_ref().map_or([0; 3], |extent| *extent);
             for (x, y) in space::GRID.screen {
                 out.push(CoordinateProbe {
                     screen: [*x, *y],
@@ -1136,6 +1174,26 @@ mod tests {
             .map(|point| point.form.at())
             .collect();
         assert_eq!(forms.len(), 5, "a descriptor form is not stated: {forms:?}");
+    }
+
+    /// Metal's recording of the layer descriptor's forms: every one compiled the map the control
+    /// route compiled.
+    #[test]
+    fn metals_layer_descriptor_forms_compile_one_map() {
+        let root = crate::recording::only_outcome(SAMPLE_FORMS).root;
+        let answers: Vec<_> = (Walk::SampleForms.points().iter())
+            .map(|point| {
+                let node = root
+                    .child(&point.at)
+                    .unwrap_or_else(|| panic!("no {}", point.at));
+                assert!(node.child("coordinates").is_some(), "{}", point.at);
+                node.children.clone()
+            })
+            .collect();
+        assert_eq!(answers.len(), 5);
+        for (at, answer) in answers.iter().enumerate() {
+            assert_eq!(*answer, answers[0], "form {at}");
+        }
     }
 
     /// The degenerate cross states **every** one-layer construction route at **every** screen with

@@ -12,10 +12,12 @@
 //! - **Visible-function tables.** The entry's `visible_function_table` parameters are read as
 //!   buffers of `u32` words (`pipeline::table`): `size()` loads word 1,
 //!   `is_null_visible_function_table` compares word 0 with 0, and entry `i` is word `2 + i`, the
-//!   function pointer's value. A function pointer so made (through `phi`, `select`, `freeze`, and
+//!   function pointer's value. So is a function pointer loaded from a program-scope constant, whose
+//!   functions' addresses become their words (`super::function_words`), whether it is called or
+//!   only compared. A function pointer so made (through `phi`, `select`, `freeze`, and
 //!   no-op casts whose other operands are words too) is carried as that word: an equality
 //!   comparison of two words (or a word and null, 0) compares words, a `ptrtoint` is the word,
-//!   and a call through it that passes no word as an argument is a **switch at the call** over
+//!   and a call through it is a **switch at the call** over
 //!   the functions the pipeline can place in a table ([`Candidate`]s) whose type is the call's:
 //!   each case calls one directly, and the default (a null entry, or a word no candidate of this
 //!   type has; both undefined in Metal, see `pipeline::table`) calls nothing and yields zero. The
@@ -27,40 +29,52 @@
 //! declaration that the post-check refuses with that candidate's reason; a table call no
 //! candidate can answer is the empty switch, whose default answers, because a table entry holds a
 //! handle and a handle exists only for a linked function. A word used any other
-//! way (stored, passed as an argument, returned, compared with something that is not one, or
-//! merged with a pointer from memory) is an escape ([`Escapes`]): the use takes `poison` in its
-//! place, after a call the post-check refuses as `DynamicCall` if it survives.
+//! way (stored to a buffer, compared with something that is not one, or merged with a pointer from
+//! memory) is an escape ([`Escapes`]): the use takes `poison` in its place, after a call the
+//! post-check refuses as `DynamicCall` if it survives.
+//!
+//! **Arguments.** A word, or a table's resource id, that a direct call or a switch's calls take as
+//! an argument is passed as a pointer again, an `inttoptr` before the call ([`Passed`]): once the
+//! callee is inlined its uses there are of that `inttoptr`, which the next pass reads as the word
+//! or the id it was made of. A copy of a recursive function that takes it unchanged in every
+//! activation takes the root's (`super::recursion`). A parameter that varies between activations and
+//! is used as a word is its function's word, which each call of the function passes
+//! ([`Passing`]).
 //!
 //! **Tables loaded from memory**. A table held in memory, an argument buffer's
 //! `visible_function_table` member, is the 8 bytes of its resource id (`gpuResourceID`, the
 //! member's AIR type is a pointer of that size; an array member is an `i64` that `inttoptr`
 //! makes the table). A table value made of such loads ([`ids`]: a `load` of it, an `inttoptr`
 //! of an `i64`, and `phi`, `select`, `freeze`, and no-op casts of those and of null, `undef`, or
-//! `poison`) is carried as its `i64` id: the load reads the id (`load i64` from the same
-//! address), and a table operation on it is word `w` of the table of that id
-//! ([`FunctionTable::Word`], which the access family reads through the stage's function-table
-//! directory and set-1 heap): `size()` is word 1, `is_null_visible_function_table` word 0 = 0,
-//! and entry `i` word `2 + i`, a function-pointer word as above. A store of one stores its id,
+//! `poison`, and of an entry parameter's table, whose id is the address of its words) is
+//! carried as its `i64` id: the load reads the id (`load i64` from the same address), and a table operation on it is word `w` of the table of that id
+//! ([`FunctionTable::Word`], which the access family reads at the id, the device address of the
+//! table's words): `size()` is word 1, `is_null_visible_function_table` word 0 = 0,
+//! and entry `i` word `2 + i`, a function-pointer word as above. Every word of the null table
+//! itself, the constant, is 0 and reads nothing. A store of one stores its id,
 //! the 8 bytes Metal stores (a table copied into memory). An id used any other way is an
-//! escape as a word is. A table operation on anything else (a table merged with an entry
-//! parameter, or made otherwise) is left as it is, and a call through it is `DynamicCall`.
+//! escape as a word is. A table operation on anything else is left as it is, and a call through it
+//! is `DynamicCall`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::budget::Meter;
 use crate::error::{DiagName, Error, Feature, MissingInput, Unsupported};
 use crate::intrinsics::{AirIntrinsic, FunctionTable};
-use crate::ir::TailKind;
-use crate::ir::{AddrSpace, Align, Block, BlockId, Body, Call, Callee, CastOp, Const};
-use crate::ir::{BinOp, IntFlags, IntPredicate, ModuleParts, Param, Type, TypeId, Value};
+use crate::ir::ArgIdx;
+use crate::ir::{AddrSpace, Align, BlockId, Body, Call, Callee, CastOp, Const};
+use crate::ir::{BinOp, IntPredicate, ModuleParts, Type, TypeId, Users, Value};
 use crate::ir::{ConstExpr, ConstId, GlobalId};
 use crate::ir::{Constant, FastMath, FuncId, Function, Idx, Inst, InstId, InstKind};
 
 use super::fold::Folder;
+use super::function_memory;
 use super::function_table::{FIRST_ENTRY_WORD, SIZE_WORD};
 use super::link::{self, Candidate, Stub, Stubs};
+use super::out::Blocks;
+use super::recursion::Passing;
 use super::renumber::isomorphism;
-use super::rewrite::{filled, invariant, scoped};
+use super::rewrite::{hold, invariant, scoped, Renamed, UNBUILT};
 use super::sccp::{self, Fact, FcState};
 
 /// An entry parameter that is a visible-function table.
@@ -87,6 +101,8 @@ pub(super) struct Cx<'a> {
     /// The functions an explicit call stack calls, each with its enter marker: a call through
     /// one's constant address calls the marker, as every direct call to it does.
     pub enters: &'a BTreeMap<FuncId, FuncId>,
+    /// How those functions pass a function pointer that differs between their activations.
+    pub passing: &'a Passing,
     /// The word each function whose address is taken is carried as.
     pub words: &'a FunctionWords,
     /// The function constants as SCCP sees them, and the entry's name: what the constants bound
@@ -94,6 +110,13 @@ pub(super) struct Cx<'a> {
     /// ([`sccp::facts`]).
     pub fcs: &'a HashMap<GlobalId, FcState>,
     pub name: &'a DiagName,
+}
+
+impl Cx<'_> {
+    /// Whether `v` is an entry parameter's table.
+    fn is_table(&self, v: Value) -> bool {
+        matches!(v, Value::Arg(a) if self.tables.iter().any(|t| t.arg == a.raw()))
+    }
 }
 
 /// The word a function's address is carried as.
@@ -162,6 +185,16 @@ impl FunctionWords {
         self.of.get(&f).copied()
     }
 
+    /// Whether any function has a word: a table can hold it, or its address is taken.
+    pub(super) fn any(&self) -> bool {
+        !self.of.is_empty()
+    }
+
+    /// Whether a body the entry reaches takes the address of a function no table can hold.
+    pub(super) fn taken(&self) -> bool {
+        !self.own.is_empty()
+    }
+
     /// The defined functions of type `ty` that have a word of the stage's own.
     fn own(&self, ty: TypeId) -> &[(u32, FuncId)] {
         self.own.get(&ty).map_or(&[], Vec::as_slice)
@@ -173,6 +206,9 @@ pub(super) struct Pass {
     pub body: Body,
     /// Whether it made a direct call to a defined function (inlining runs again).
     pub calls: bool,
+    /// Whether a copy of a recursive function takes a function's word as a parameter, so what a
+    /// call passes for it may be read as a word yet: another pass runs.
+    pub passes: bool,
 }
 
 /// The table a table operation reads.
@@ -216,6 +252,9 @@ enum Plan {
     /// A function pointer loaded from memory: `load i64` from its address, the word in its low
     /// half.
     WordLoad,
+    /// A parameter of a recursive function's copy: the call of the marker of its word
+    /// ([`Passing::words`]).
+    Param(FuncId),
     /// A function pointer made of an integer (`inttoptr`) other than 32 bits wide: that integer
     /// cast to the word's 32 bits by this.
     FromInt(CastOp),
@@ -294,9 +333,13 @@ pub(super) fn pass(
         let Some(analysis) = analyze(body, parts, stubs, cx, m, held)? else {
             return Ok(None);
         };
-        let calls = analysis.calls;
+        let (calls, passes) = (analysis.calls, analysis.passes);
         let body = emit(body, parts, &analysis, cx, m, held)?;
-        Ok(Some(Pass { body, calls }))
+        Ok(Some(Pass {
+            body,
+            calls,
+            passes,
+        }))
     })
 }
 
@@ -305,11 +348,15 @@ struct Analysis {
     plans: BTreeMap<InstId, Plan>,
     sites: Vec<Site>,
     calls: bool,
+    /// [`Pass::passes`].
+    passes: bool,
     /// The function-pointer words (the web), which the rewrite carries as `i32`, and the tables
     /// carried as their `i64` resource ids ([`ids`]).
     words: BTreeSet<InstId>,
     /// The uses of a word in no position a word can take ([`Escapes`]).
     escapes: Escapes,
+    /// The words and tables each call takes as arguments, each once.
+    passed: BTreeMap<InstId, Vec<Passed>>,
     /// The declaration of [`FunctionTable::Word`], when a table operation reads a table by its
     /// resource id.
     word: Option<FuncId>,
@@ -318,10 +365,21 @@ struct Analysis {
     /// Each constant converting a function's address to an integer, as its word at that width:
     /// replaced in every operand.
     consts: BTreeMap<ConstId, ConstId>,
+    /// Whether an entry parameter's table is carried as its resource id, beside others.
+    param_ids: bool,
 }
 
-/// The uses of words that are no word operations (a word stored, passed as an argument, or
-/// compared with something that is not one). Each such instruction takes `poison` of the
+/// A word, or a table carried as its resource id, that a call takes as an argument: the call takes
+/// a pointer made of it again.
+#[derive(Clone, Copy, Debug)]
+struct Passed {
+    value: InstId,
+    /// Whether it is a table.
+    table: bool,
+}
+
+/// The uses of words that are no word operations (a word stored to a buffer, or compared with
+/// something that is not one). Each such instruction takes `poison` of the
 /// pointer's type in place of the word, and a call to a declaration refused as `DynamicCall`
 /// precedes it (or, for a `phi`, its block's first other instruction): the post-check refuses
 /// that call if SCCP keeps it, so the `poison` is never observed, and a use SCCP removes costs
@@ -345,78 +403,6 @@ struct Escapes {
     poison: BTreeMap<TypeId, ConstId>,
 }
 
-/// Who uses each instruction's result: a compressed table over the body.
-struct Users {
-    start: Vec<u32>,
-    list: Vec<InstId>,
-}
-
-impl Users {
-    fn build(body: &Body, m: &mut Meter, held: &mut usize) -> Result<Users, Error> {
-        let n = body.insts.len();
-        let mut start = filled(m, held, n + 1, 0u32)?;
-        for inst in body.insts.values() {
-            m.tick(1)?;
-            inst.kind.for_each_value(|v| {
-                if let Value::Inst(i) = v {
-                    if let Some(s) = start.get_mut(i.index() + 1) {
-                        *s += 1;
-                    }
-                }
-            });
-        }
-        for k in 1..start.len() {
-            let prev = start.get(k - 1).copied().unwrap_or(0);
-            if let Some(s) = start.get_mut(k) {
-                *s += prev;
-            }
-        }
-        let total = start.last().copied().unwrap_or(0) as usize;
-        // A user is listed once per operand naming the value; every consumer is idempotent.
-        let mut list = filled(m, held, total, InstId::new(0))?;
-        let mut next = filled(m, held, n, 0u32)?;
-        next.copy_from_slice(start.get(..n).unwrap_or(&[]));
-        for (u, inst) in body.insts.iter() {
-            m.tick(1)?;
-            inst.kind.for_each_value(|v| {
-                let Value::Inst(i) = v else { return };
-                if let Some(slot) = next.get_mut(i.index()) {
-                    if let Some(l) = list.get_mut(*slot as usize) {
-                        *l = u;
-                    }
-                    *slot += 1;
-                }
-            });
-        }
-        Ok(Users { start, list })
-    }
-
-    fn of(&self, i: InstId) -> &[InstId] {
-        let s = self.start.get(i.index()).copied().unwrap_or(0) as usize;
-        let e = self.start.get(i.index() + 1).copied().unwrap_or(0) as usize;
-        self.list.get(s..e).unwrap_or(&[])
-    }
-}
-
-/// The block holding instruction `i` (blocks tile the arena in order).
-fn block_of(body: &Body, i: InstId) -> Option<BlockId> {
-    let mut lo = 0usize;
-    let mut hi = body.blocks.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let b = BlockId::from_index(mid)?;
-        let block = body.blocks.get(b)?;
-        if i < block.start {
-            hi = mid;
-        } else if i >= block.end {
-            lo = mid + 1;
-        } else {
-            return Some(b);
-        }
-    }
-    None
-}
-
 impl Escapes {
     /// Record `u`, an instruction of `body` using a word of `words` in no position a word can
     /// take.
@@ -436,8 +422,7 @@ impl Escapes {
             .get(u)
             .ok_or_else(|| invariant("a user out of range"))?;
         let charge = std::mem::size_of::<InstId>() * 4;
-        m.charge(charge)?;
-        *held += charge;
+        hold(m, held, charge)?;
         self.users.insert(u);
         let decl = match self.decl {
             Some(d) => d,
@@ -465,8 +450,7 @@ impl Escapes {
                     value: Const::Poison,
                 };
                 let c = parts.consts.intern(poison, m)?;
-                m.charge(std::mem::size_of::<(TypeId, ConstId)>() * 2)?;
-                *held += std::mem::size_of::<(TypeId, ConstId)>() * 2;
+                hold(m, held, std::mem::size_of::<(TypeId, ConstId)>() * 2)?;
                 slot.insert(c);
             }
         }
@@ -491,7 +475,8 @@ impl Escapes {
             .ok_or_else(|| invariant("a user out of range"))?;
         let at = match inst.kind {
             InstKind::Phi { .. } => {
-                let block = block_of(body, u)
+                let block = body
+                    .block_of(u)
                     .and_then(|b| body.blocks.get(b))
                     .ok_or_else(|| invariant("a phi outside the blocks"))?;
                 block
@@ -509,8 +494,7 @@ impl Escapes {
         let decls = self.markers.entry(at).or_default();
         if !decls.contains(&decl) {
             let charge = std::mem::size_of::<(InstId, FuncId)>() * 2;
-            m.charge(charge)?;
-            *held += charge;
+            hold(m, held, charge)?;
             decls.push(decl);
         }
         Ok(())
@@ -538,8 +522,7 @@ impl Escapes {
                     }
                 };
                 let d = refused_marker(parts, stubs, b"visible function reference", e, m)?;
-                m.charge(std::mem::size_of::<(FuncId, FuncId)>() * 2)?;
-                *held += std::mem::size_of::<(FuncId, FuncId)>() * 2;
+                hold(m, held, std::mem::size_of::<(FuncId, FuncId)>() * 2)?;
                 self.missing.insert(stub, d);
                 d
             }
@@ -558,12 +541,7 @@ fn unfolded_decl(
     m: &mut Meter,
 ) -> Result<FuncId, Error> {
     let i32t = parts.types.intern(Type::Int(32), m)?;
-    let ty = Type::Function {
-        ret,
-        params: Box::new([i32t]),
-        vararg: false,
-    };
-    let ty = parts.types.intern(ty, m)?;
+    let ty = parts.types.function(ret, &[i32t], m)?;
     let e = Unsupported::not_implemented(Feature::DynamicCall).into();
     refused(parts, stubs, (b"function pointer", ty), e, m)
 }
@@ -578,17 +556,13 @@ fn refused_marker(
     m: &mut Meter,
 ) -> Result<FuncId, Error> {
     let void = parts.types.intern(Type::Void, m)?;
-    let ty = Type::Function {
-        ret: void,
-        params: Box::new([]),
-        vararg: false,
-    };
-    let ty = parts.types.intern(ty, m)?;
+    let ty = parts.types.function(void, &[], m)?;
     refused(parts, stubs, (name, ty), e, m)
 }
 
-/// The defined function `callee` calls through its constant address at its own type, if any.
-fn constant_target(
+/// The defined function a call through constant `callee` at type `fn_ty` calls, if any: for a stub or
+/// a dynamic library's import, what a call to it calls ([`Stubs::target`]).
+pub(super) fn constant_target(
     parts: &ModuleParts,
     stubs: &Stubs,
     callee: Value,
@@ -600,10 +574,7 @@ fn constant_target(
     let Some(Const::FuncAddr(f)) = parts.consts.get(c).map(|k| &k.value) else {
         return None;
     };
-    let target = match stubs.get(*f) {
-        Some(link::Stub::Resolved { call, .. }) => *call,
-        _ => *f,
-    };
+    let target = stubs.target(*f);
     let func = parts.funcs.get(target)?;
     (func.body.is_some() && func.ty == fn_ty).then_some(target)
 }
@@ -645,19 +616,23 @@ fn word_decl(parts: &mut ModuleParts, m: &mut Meter) -> Result<FuncId, Error> {
     const NAME: &[u8] = b"visible_function_table word";
     let i32t = parts.types.intern(Type::Int(32), m)?;
     let i64t = parts.types.intern(Type::Int(64), m)?;
-    let ty = Type::Function {
-        ret: i32t,
-        params: Box::new([i64t, i32t]),
-        vararg: false,
-    };
-    let ty = parts.types.intern(ty, m)?;
+    let ty = parts.types.function(i32t, &[i64t, i32t], m)?;
+    declare_once(parts, (NAME, ty), m)
+}
+
+/// The module's own declaration named `name`, of function type `ty`, or else a new one.
+pub(super) fn declare_once(
+    parts: &mut ModuleParts,
+    (name, ty): (&[u8], TypeId),
+    m: &mut Meter,
+) -> Result<FuncId, Error> {
     let found = parts
         .funcs
         .iter()
-        .find(|(_, f)| f.body.is_none() && f.ty == ty && parts.symbols.get(f.name) == Some(NAME));
+        .find(|(_, f)| f.body.is_none() && f.ty == ty && parts.symbols.get(f.name) == Some(name));
     match found {
         Some((id, _)) => Ok(id),
-        None => declare(parts, (NAME, ty), m),
+        None => declare(parts, (name, ty), m),
     }
 }
 
@@ -672,33 +647,8 @@ pub(super) fn declare(
         _ => return Err(invariant("a call's type is not a function type")),
     };
     let sym = parts.symbols.intern(name, m)?;
-    let mut ps = Vec::new();
-    m.reserve(&mut ps, params)?;
-    ps.resize(params, Param::default());
-    let f = Function {
-        name: sym,
-        ty,
-        linkage: crate::ir::Linkage::External,
-        visibility: Default::default(),
-        unnamed_addr: Default::default(),
-        cconv: crate::ir::CallConv::C,
-        attrs: Default::default(),
-        ret_attrs: Default::default(),
-        params: ps.into_boxed_slice(),
-        body: None,
-        section: None,
-        align: None,
-    };
+    let f = Function::plain((sym, ty), params, None, m)?;
     parts.funcs.push(f, m)
-}
-
-/// The type of value `v` of `body`.
-fn value_ty(body: &Body, parts: &ModuleParts, cx: &Cx<'_>, v: Value) -> Option<TypeId> {
-    match v {
-        Value::Inst(i) => body.insts.get(i).map(|i| i.ty),
-        Value::Arg(a) => cx.params.get(a.index()).copied(),
-        Value::Const(c) => parts.consts.ty(c),
-    }
 }
 
 /// How table value `inst` is carried as its resource id, if it can be: a plain `load` reads the id
@@ -723,9 +673,17 @@ fn id_plan(
             op: CastOp::IntToPtr,
             v,
         } => {
-            let bits = value_ty(body, parts, cx, *v).and_then(|t| parts.types.int_bits(t));
+            let bits = body
+                .value_ty(&parts.consts, cx.params, *v)
+                .and_then(|t| parts.types.int_bits(t));
             (bits == Some(64)).then_some(Plan::Forward(*v))
         }
+        InstKind::Call(call) => match call.callee {
+            Callee::Direct(f) if !is_fn_ptr(parts, inst.ty) => {
+                cx.passing.words.get(&f).copied().map(Plan::Param)
+            }
+            _ => None,
+        },
         InstKind::Cast {
             op: CastOp::Bitcast | CastOp::AddrSpaceCast,
             v,
@@ -749,11 +707,24 @@ fn id_plan(
     }
 }
 
+/// Whether `user`, a user of `v`, is a pointer that carries it on: a `phi`, `select`, `freeze` or
+/// no-op cast of it.
+fn carries(parts: &ModuleParts, user: &Inst, v: InstId) -> bool {
+    let of = match &user.kind {
+        InstKind::Phi { .. } | InstKind::Freeze(_) => true,
+        InstKind::Select { c, .. } => *c != Value::Inst(v),
+        InstKind::Cast { op, .. } => matches!(op, CastOp::Bitcast | CastOp::AddrSpaceCast),
+        _ => false,
+    };
+    of && is_ptr(parts, user.ty)
+}
+
 /// The id web: the table values carried as their `i64` resource ids, found from `seeds` (the table
 /// operands of table operations on no entry parameter) through each member's carried operands and
 /// its `phi`, `select`, `freeze`, and no-op cast users. A value is a member when it has an
-/// [`id_plan`] and every operand it carries is a member or null, `undef`, or `poison`; the others
-/// are pruned to a fixed point, and a table operation on one is left as it is.
+/// [`id_plan`] and every operand it carries is a member, an entry parameter's table, or null,
+/// `undef`, or `poison`; the others are pruned to a fixed point, and a table operation on one is
+/// left as it is.
 fn ids(
     (body, parts, cx): (&Body, &ModuleParts, &Cx<'_>),
     seeds: &[Value],
@@ -768,8 +739,7 @@ fn ids(
     let mut work: Vec<InstId> = Vec::new();
     let mut carried = Vec::new();
     let push = |work: &mut Vec<InstId>, i: InstId, m: &mut Meter, held: &mut usize| {
-        m.charge(std::mem::size_of::<InstId>())?;
-        *held += std::mem::size_of::<InstId>();
+        hold(m, held, std::mem::size_of::<InstId>())?;
         work.push(i);
         Ok::<(), Error>(())
     };
@@ -783,8 +753,7 @@ fn ids(
         if seen.contains(&v) {
             continue;
         }
-        m.charge(one)?;
-        *held += one;
+        hold(m, held, one)?;
         seen.insert(v);
         let inst = body
             .insts
@@ -794,8 +763,7 @@ fn ids(
         let Some(plan) = id_plan((body, parts, cx), inst, &mut carried) else {
             continue;
         };
-        m.charge(entry)?;
-        *held += entry;
+        hold(m, held, entry)?;
         members.insert(v, plan);
         for &x in &carried {
             if let Value::Inst(i) = x {
@@ -804,7 +772,7 @@ fn ids(
                 }
             }
         }
-        for &u in users.of(v) {
+        for &u in users.get(v) {
             if seen.contains(&u) {
                 continue;
             }
@@ -812,23 +780,13 @@ fn ids(
                 .insts
                 .get(u)
                 .ok_or_else(|| invariant("a user out of range"))?;
-            let carries = match &user.kind {
-                InstKind::Phi { .. } | InstKind::Freeze(_) => true,
-                InstKind::Select { c, .. } => *c != Value::Inst(v),
-                InstKind::Cast {
-                    op: CastOp::Bitcast | CastOp::AddrSpaceCast,
-                    ..
-                } => true,
-                _ => false,
-            };
-            if carries && is_ptr(parts, user.ty) {
+            if carries(parts, user, v) {
                 push(&mut work, u, m, held)?;
             }
         }
     }
     let mut check: Vec<InstId> = members.keys().copied().collect();
-    m.charge(check.len() * std::mem::size_of::<InstId>())?;
-    *held += check.len() * std::mem::size_of::<InstId>();
+    hold(m, held, check.len() * std::mem::size_of::<InstId>())?;
     while let Some(v) = check.pop() {
         m.tick(1)?;
         if !members.contains_key(&v) {
@@ -842,14 +800,14 @@ fn ids(
         id_plan((body, parts, cx), inst, &mut carried);
         let fine = carried.iter().all(|&x| match x {
             Value::Inst(i) => members.contains_key(&i),
-            other => word_constant(parts, other),
+            Value::Arg(_) => cx.is_table(x),
+            Value::Const(_) => word_constant(parts, x),
         });
         if !fine {
             members.remove(&v);
-            for &u in users.of(v) {
+            for &u in users.get(v) {
                 if members.contains_key(&u) {
-                    m.charge(std::mem::size_of::<InstId>())?;
-                    *held += std::mem::size_of::<InstId>();
+                    hold(m, held, std::mem::size_of::<InstId>())?;
                     check.push(u);
                 }
             }
@@ -867,8 +825,8 @@ struct IdOp {
     index: Option<Value>,
 }
 
-/// The function constant `v` holds the address of, what a call to a resolved stub calls (its
-/// linked definition, or the definition's adapter) for the stub's, with its word when it has one.
+/// The function constant `v` holds the address of, what a call to it calls for a stub's or a
+/// dynamic-library import's ([`Stubs::target`]), with its word when it has one.
 fn addr_word(parts: &ModuleParts, stubs: &Stubs, cx: &Cx<'_>, v: Value) -> Option<(FuncId, u32)> {
     let Value::Const(c) = v else {
         return None;
@@ -876,16 +834,13 @@ fn addr_word(parts: &ModuleParts, stubs: &Stubs, cx: &Cx<'_>, v: Value) -> Optio
     let Some(Const::FuncAddr(f)) = parts.consts.get(c).map(|k| &k.value) else {
         return None;
     };
-    let target = match stubs.get(*f) {
-        Some(Stub::Resolved { call, .. }) => *call,
-        _ => *f,
-    };
+    let target = stubs.target(*f);
     cx.words.word(target).map(|w| (target, w))
 }
 
 /// Whether `ty` is a function pointer's type: a pointer into the thread space, as a function's
 /// address is.
-fn is_fn_ptr(parts: &ModuleParts, ty: TypeId) -> bool {
+pub(super) fn is_fn_ptr(parts: &ModuleParts, ty: TypeId) -> bool {
     matches!(
         parts.types.get(ty),
         Some(Type::Ptr {
@@ -894,21 +849,65 @@ fn is_fn_ptr(parts: &ModuleParts, ty: TypeId) -> bool {
     )
 }
 
-/// Whether `ptr`, an address, points into memory a function pointer can live in: a thread's or
+/// Whether `ptr`, an address, points into memory a function pointer can be written to: a thread's or
 /// its threadgroup's. Metal refuses a function pointer as a buffer's pointee, so one
 /// in device or constant memory has no Metal meaning to keep.
 fn holds_fn_ptrs(body: &Body, parts: &ModuleParts, cx: &Cx<'_>, ptr: Value) -> bool {
     matches!(
-        value_ty(body, parts, cx, ptr).and_then(|t| parts.types.get(t)),
+        body.value_ty(&parts.consts, cx.params, ptr)
+            .and_then(|t| parts.types.get(t)),
         Some(Type::Ptr {
             space: AddrSpace::Thread | AddrSpace::Threadgroup
         })
     )
 }
 
+/// Whether `ptr` points into constant memory. A function pointer loaded from there is a
+/// program-scope constant's, which holds the functions' words (`super::function_words`): Metal
+/// refuses a buffer of function pointers.
+fn constant_address(body: &Body, parts: &ModuleParts, cx: &Cx<'_>, ptr: Value) -> bool {
+    matches!(
+        body.value_ty(&parts.consts, cx.params, ptr)
+            .and_then(|t| parts.types.get(t)),
+        Some(Type::Ptr {
+            space: AddrSpace::Constant
+        })
+    )
+}
+
+/// The instruction `v` is where it is a function pointer made of a 32-bit integer: the word an
+/// earlier pass passed to a function since inlined ([`Passed`]).
+fn made_of_word((body, parts, cx): (&Body, &ModuleParts, &Cx<'_>), v: Value) -> Option<InstId> {
+    let Value::Inst(i) = v else {
+        return None;
+    };
+    let inst = body.insts.get(i).filter(|n| is_fn_ptr(parts, n.ty))?;
+    let InstKind::Cast {
+        op: CastOp::IntToPtr,
+        v: x,
+    } = inst.kind
+    else {
+        return None;
+    };
+    let ty = body.value_ty(&parts.consts, cx.params, x)?;
+    (parts.types.int_bits(ty) == Some(32)).then_some(i)
+}
+
+/// The instruction `v` is where it is a function pointer loaded from a program-scope constant,
+/// which holds the function's word.
+fn constants_word((body, parts, cx): (&Body, &ModuleParts, &Cx<'_>), v: Value) -> Option<InstId> {
+    let Value::Inst(i) = v else {
+        return None;
+    };
+    let inst = body.insts.get(i).filter(|n| is_fn_ptr(parts, n.ty))?;
+    let loaded = matches!(inst.kind, InstKind::Load { ptr, volatile: false, atomic: None, .. }
+        if constant_address(body, parts, cx, ptr));
+    loaded.then_some(i)
+}
+
 /// Push to `out` the operands `kind` carries when it is a carrier of a function pointer: a
 /// `phi`, a `select` (its condition aside), a `freeze`, or a no-op cast. Whether it is one.
-fn carried(kind: &InstKind, out: &mut Vec<Value>) -> bool {
+pub(super) fn carried(kind: &InstKind, out: &mut Vec<Value>) -> bool {
     match kind {
         InstKind::Phi { incoming, .. } => {
             out.extend(incoming.iter().map(|&(x, _)| x));
@@ -943,10 +942,11 @@ struct Reach {
 }
 
 /// What the word `callee`, a member of `web`, may hold: the carriers' operands back to the
-/// constant addresses and the words that may be any function's.
+/// constant addresses and the words that may be any function's. `entries` says whether `body` reads
+/// an entry of any table, which a word loaded from a thread's memory may then be.
 fn reach(
     (body, parts, stubs, cx): (&Body, &ModuleParts, &Stubs, &Cx<'_>),
-    plans: &BTreeMap<InstId, Plan>,
+    (plans, entries): (&BTreeMap<InstId, Plan>, bool),
     callee: Value,
     m: &mut Meter,
     held: &mut usize,
@@ -959,8 +959,7 @@ fn reach(
         m.tick(1)?;
         let Value::Inst(i) = v else {
             if let Some((f, _)) = addr_word(parts, stubs, cx, v) {
-                m.charge(std::mem::size_of::<FuncId>() * 2)?;
-                *held += std::mem::size_of::<FuncId>() * 2;
+                hold(m, held, std::mem::size_of::<FuncId>() * 2)?;
                 r.funcs.insert(f);
             }
             continue;
@@ -968,23 +967,27 @@ fn reach(
         if !seen.insert(i) {
             continue;
         }
-        m.charge(std::mem::size_of::<InstId>() * 3)?;
-        *held += std::mem::size_of::<InstId>() * 3;
+        hold(m, held, std::mem::size_of::<InstId>() * 3)?;
         let inst = body
             .insts
             .get(i)
             .ok_or_else(|| invariant("a word out of range"))?;
         ops.clear();
         if carried(&inst.kind, &mut ops) {
-            m.charge(ops.len() * std::mem::size_of::<Value>())?;
-            *held += ops.len() * std::mem::size_of::<Value>();
+            hold(m, held, ops.len() * std::mem::size_of::<Value>())?;
             stack.extend(ops.iter().copied());
             continue;
         }
         r.any = true;
-        if matches!(plans.get(&i), Some(Plan::Lookup { .. })) {
-            r.table = true;
-        }
+        // A word an earlier pass passed to a function may be a table's entry: no other pointer is
+        // made of a 32-bit integer.
+        r.table |= match &inst.kind {
+            InstKind::Load { ptr, .. } => entries && holds_fn_ptrs(body, parts, cx, *ptr),
+            _ => {
+                matches!(plans.get(&i), Some(Plan::Lookup { .. } | Plan::Param(_)))
+                    || made_of_word((body, parts, cx), v).is_some()
+            }
+        };
     }
     Ok(r)
 }
@@ -1004,10 +1007,16 @@ fn analyze(
     let mut seeds = Vec::new();
     let mut id_ops: Vec<IdOp> = Vec::new();
     // The values a use needs as words: a call's callee that is no constant, a carrier of a
-    // function's address, and what a function's address is compared with.
+    // function's address, what a function's address is compared with, a pointer made of a word
+    // or loaded from a program-scope constant where it is compared, carried, or stored, and one
+    // loaded from memory that holds functions where it is compared.
     let mut demand: Vec<InstId> = Vec::new();
     // The calls through a pointer that is no constant: each call, its callee, and its type.
     let mut indirect: Vec<(InstId, InstId, TypeId)> = Vec::new();
+    // The parameters of recursive functions that are words in some copy.
+    let mut worded: BTreeSet<(FuncId, u32)> = BTreeSet::new();
+    // The stores of an entry parameter's table.
+    let mut table_stores: Vec<InstId> = Vec::new();
     // The stores of a function's address.
     let mut addr_stores: Vec<InstId> = Vec::new();
     // Each function address's word as an `i32` constant, and each constant converting a
@@ -1034,8 +1043,7 @@ fn analyze(
             };
             if let Some((_, w)) = addr_word(parts, stubs, cx, v) {
                 if read.insert(c) {
-                    m.charge(std::mem::size_of::<(ConstId, ConstId)>() * 3)?;
-                    *held += std::mem::size_of::<(ConstId, ConstId)>() * 3;
+                    hold(m, held, std::mem::size_of::<(ConstId, ConstId)>() * 3)?;
                     let i32t = parts.types.intern(Type::Int(32), m)?;
                     let word = Constant {
                         ty: i32t,
@@ -1068,8 +1076,7 @@ fn analyze(
                 } else {
                     u64::from(w) & ((1u64 << bits) - 1)
                 };
-                m.charge(std::mem::size_of::<(ConstId, ConstId)>() * 3)?;
-                *held += std::mem::size_of::<(ConstId, ConstId)>() * 3;
+                hold(m, held, std::mem::size_of::<(ConstId, ConstId)>() * 3)?;
                 let word = parts.consts.intern(
                     Constant {
                         ty,
@@ -1081,8 +1088,7 @@ fn analyze(
             }
         }
         if converts {
-            m.charge(std::mem::size_of::<InstId>())?;
-            *held += std::mem::size_of::<InstId>();
+            hold(m, held, std::mem::size_of::<InstId>())?;
             const_users.push(i);
         }
         let is_addr = |v: Value| addr_word(parts, stubs, cx, v).is_some();
@@ -1094,33 +1100,73 @@ fn analyze(
             } => {
                 for (x, y) in [(*a, *b), (*b, *a)] {
                     if let (true, Value::Inst(y)) = (is_addr(x), y) {
-                        m.charge(std::mem::size_of::<InstId>())?;
-                        *held += std::mem::size_of::<InstId>();
+                        hold(m, held, std::mem::size_of::<InstId>())?;
                         demand.push(y);
                     }
+                }
+                // Two functions' addresses, or one and null, compare as their words.
+                let null = |v: Value| {
+                    matches!(v, Value::Const(c)
+                        if matches!(parts.consts.get(c).map(|k| &k.value), Some(Const::Null)))
+                };
+                if (is_addr(*a) && (is_addr(*b) || null(*b))) || (null(*a) && is_addr(*b)) {
+                    hold(m, held, charge)?;
+                    plans.insert(i, Plan::Cmp);
                 }
             }
             InstKind::Store { val, ptr, .. }
                 if is_addr(*val) && !is_addr(*ptr) && holds_fn_ptrs(body, parts, cx, *ptr) =>
             {
-                m.charge(std::mem::size_of::<InstId>())?;
-                *held += std::mem::size_of::<InstId>();
+                hold(m, held, std::mem::size_of::<InstId>())?;
                 addr_stores.push(i);
+            }
+            InstKind::Store { val, .. } if cx.is_table(*val) => {
+                hold(m, held, std::mem::size_of::<InstId>())?;
+                table_stores.push(i);
             }
             kind if is_ptr(parts, inst.ty) => {
                 operands.clear();
                 if carried(kind, &mut operands) && operands.iter().any(|&v| is_addr(v)) {
-                    m.charge(std::mem::size_of::<InstId>())?;
-                    *held += std::mem::size_of::<InstId>();
+                    hold(m, held, std::mem::size_of::<InstId>())?;
                     demand.push(i);
                 }
             }
             _ => {}
         }
+        // `operands` are a pointer's carried ones by now, none where it carries none.
+        let as_words: &[Value] = match &inst.kind {
+            InstKind::ICmp {
+                pred: IntPredicate::Eq | IntPredicate::Ne,
+                ..
+            }
+            | InstKind::Cast {
+                op: CastOp::PtrToInt,
+                ..
+            } => &operands,
+            InstKind::Store { val, ptr, .. } if holds_fn_ptrs(body, parts, cx, *ptr) => {
+                std::slice::from_ref(val)
+            }
+            _ if is_ptr(parts, inst.ty) => &operands,
+            _ => &[],
+        };
+        for &v in as_words {
+            let word =
+                made_of_word((body, parts, cx), v).or_else(|| constants_word((body, parts, cx), v));
+            if let Some(y) = word {
+                hold(m, held, std::mem::size_of::<InstId>())?;
+                demand.push(y);
+            }
+        }
         let InstKind::Call(call) = &inst.kind else {
             continue;
         };
         match &call.callee {
+            Callee::Direct(f) => {
+                if let Some(&param) = cx.passing.params.get(f) {
+                    hold(m, held, std::mem::size_of::<(FuncId, u32)>() * 2)?;
+                    worded.insert(param);
+                }
+            }
             Callee::Air {
                 op: AirIntrinsic::FunctionTable(op),
                 ..
@@ -1143,9 +1189,8 @@ fn analyze(
                     ),
                     _ => None,
                 };
-                let Value::Arg(a) = table else {
-                    m.charge(std::mem::size_of::<IdOp>())?;
-                    *held += std::mem::size_of::<IdOp>();
+                let Value::Arg(_) = table else {
+                    hold(m, held, std::mem::size_of::<IdOp>())?;
                     id_ops.push(IdOp {
                         at: i,
                         op: *op,
@@ -1154,15 +1199,14 @@ fn analyze(
                     });
                     continue;
                 };
-                if !cx.tables.iter().any(|t| t.arg == a.raw()) {
+                if !cx.is_table(table) {
                     continue;
                 }
                 let plan = match index {
                     None if *op == FunctionTable::Size => Plan::Size(TableRef::Param(table)),
                     None => Plan::IsNull(TableRef::Param(table)),
                     Some(index) => {
-                        m.charge(charge)?;
-                        *held += charge;
+                        hold(m, held, charge)?;
                         web.insert(i);
                         seeds.push(i);
                         Plan::Lookup {
@@ -1171,30 +1215,64 @@ fn analyze(
                         }
                     }
                 };
-                m.charge(charge)?;
-                *held += charge;
+                hold(m, held, charge)?;
                 plans.insert(i, plan);
             }
             Callee::Indirect { callee, fn_ty } => {
                 if let Some(target) = constant_target(parts, stubs, *callee, *fn_ty) {
-                    m.charge(charge)?;
-                    *held += charge;
-                    match cx.enters.get(&target) {
-                        Some(&enter) => {
-                            plans.insert(i, Plan::Direct(enter));
-                        }
-                        None => {
-                            plans.insert(i, Plan::Direct(target));
-                            calls = true;
-                        }
-                    }
+                    hold(m, held, charge)?;
+                    let enter = cx.enters.get(&target).copied();
+                    calls |= enter.is_none();
+                    plans.insert(i, Plan::Direct(enter.unwrap_or(target)));
                 } else if let Value::Inst(c) = callee {
-                    m.charge(std::mem::size_of::<(InstId, InstId, TypeId)>())?;
-                    *held += std::mem::size_of::<(InstId, InstId, TypeId)>();
+                    hold(m, held, std::mem::size_of::<(InstId, InstId, TypeId)>())?;
                     indirect.push((i, *c, *fn_ty));
                 }
             }
             _ => {}
+        }
+    }
+    if cx.words.any() && super::promote::has_memory(body) {
+        demand.extend(function_memory::compared(body, parts, cx.params, m, held)?);
+    }
+    // What a call of a recursive function passes for a parameter that is a word: a function's
+    // is demanded as one, and a table's read as its resource id.
+    let mut tables: Vec<Value> = Vec::new();
+    let mut passes = !worded.is_empty();
+    if passes {
+        for inst in body.insts.values() {
+            m.tick(1)?;
+            let InstKind::Call(call) = &inst.kind else {
+                continue;
+            };
+            let Callee::Direct(marker) = call.callee else {
+                continue;
+            };
+            let Some((called, first)) = cx.passing.calls.get(&marker) else {
+                continue;
+            };
+            for (at, &v) in (0u32..).zip(call.args.iter().skip(*first)) {
+                if !called.iter().any(|&f| worded.contains(&(f, at))) {
+                    continue;
+                }
+                let Value::Inst(y) = v else { continue };
+                let made = body.insts.get(y);
+                let made = made.ok_or_else(|| invariant("an argument out of range"))?;
+                if matches!(
+                    made.kind,
+                    InstKind::Cast {
+                        op: CastOp::IntToPtr,
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                hold(m, held, std::mem::size_of::<(InstId, Value)>())?;
+                match is_fn_ptr(parts, made.ty) {
+                    true => demand.push(y),
+                    false => tables.push(v),
+                }
+            }
         }
     }
     // What the function constants bound so far decide of the values a use needs as words, by
@@ -1208,11 +1286,7 @@ fn analyze(
         scoped(m, |m, scratch| {
             let facts = {
                 let mut scx = sccp::Context {
-                    folder: Folder {
-                        types: &parts.types,
-                        consts: &mut parts.consts,
-                        held: 0,
-                    },
+                    folder: Folder::new((&parts.types, &parts.data_layout), &mut parts.consts),
                     globals: &parts.globals,
                     fcs: cx.fcs,
                     name: cx.name.clone(),
@@ -1229,26 +1303,17 @@ fn analyze(
                 };
                 match (fact, target) {
                     (Fact::Settled, _) => {
-                        m.charge(std::mem::size_of::<InstId>() * 3)?;
-                        *held += std::mem::size_of::<InstId>() * 3;
+                        hold(m, held, std::mem::size_of::<InstId>() * 3)?;
                         settled.insert(call);
                     }
                     (_, Some(target)) => {
-                        m.charge(charge)?;
-                        *held += charge;
-                        match cx.enters.get(&target) {
-                            Some(&enter) => {
-                                plans.insert(call, Plan::Direct(enter));
-                            }
-                            None => {
-                                plans.insert(call, Plan::Direct(target));
-                                calls = true;
-                            }
-                        }
+                        hold(m, held, charge)?;
+                        let enter = cx.enters.get(&target).copied();
+                        calls |= enter.is_none();
+                        plans.insert(call, Plan::Direct(enter.unwrap_or(target)));
                     }
                     (_, None) => {
-                        m.charge(std::mem::size_of::<InstId>())?;
-                        *held += std::mem::size_of::<InstId>();
+                        hold(m, held, std::mem::size_of::<InstId>())?;
                         demand.push(callee);
                     }
                 }
@@ -1256,19 +1321,37 @@ fn analyze(
             Ok(())
         })?;
     }
-    let users = match seeds.is_empty() && id_ops.is_empty() && demand.is_empty() {
+    tables.extend(id_ops.iter().map(|o| o.table));
+    hold(m, held, id_ops.len() * std::mem::size_of::<Value>())?;
+    let users = match seeds.is_empty() && tables.is_empty() && demand.is_empty() {
         true => None,
-        false => Some(Users::build(body, m, held)?),
+        false => {
+            let users = Users::of(body, m)?;
+            *held = held.saturating_add(users.ledger_bytes());
+            Some(users)
+        }
     };
     // The tables loaded from memory: each operation on one carried as its resource id reads its
     // words by that id.
     let mut idweb: BTreeMap<InstId, Plan> = BTreeMap::new();
     let mut word = None;
-    if let (Some(users), false) = (&users, id_ops.is_empty()) {
-        let operands: Vec<Value> = id_ops.iter().map(|o| o.table).collect();
-        m.charge(operands.len() * std::mem::size_of::<Value>())?;
-        *held += operands.len() * std::mem::size_of::<Value>();
-        idweb = ids((body, parts, cx), &operands, users, m, held)?;
+    let mut param_ids = false;
+    if let (Some(users), false) = (&users, tables.is_empty()) {
+        idweb = ids((body, parts, cx), &tables, users, m, held)?;
+        let mut operands = Vec::new();
+        for (&v, plan) in &idweb {
+            passes |= matches!(plan, Plan::Param(_));
+            if let Some(inst) = body.insts.get(v) {
+                id_plan((body, parts, cx), inst, &mut operands);
+            }
+            param_ids |= operands.drain(..).any(|x| cx.is_table(x));
+        }
+        // An entry parameter's table is stored as its id beside those read as one.
+        if !idweb.is_empty() {
+            param_ids |= !table_stores.is_empty();
+            hold(m, held, charge * table_stores.len())?;
+            plans.extend(table_stores.iter().map(|&i| (i, Plan::IdStore)));
+        }
         for o in &id_ops {
             let read = match o.table {
                 Value::Inst(t) => idweb.contains_key(&t),
@@ -1282,29 +1365,28 @@ fn analyze(
                 (FunctionTable::Size, _) => Plan::Size(table),
                 (FunctionTable::IsNull, _) => Plan::IsNull(table),
                 (_, Some(index)) => {
-                    m.charge(charge)?;
-                    *held += charge;
+                    hold(m, held, charge)?;
                     web.insert(o.at);
                     seeds.push(o.at);
                     Plan::Lookup { table, index }
                 }
                 (_, None) => return Err(invariant("a table lookup without an index")),
             };
-            m.charge(charge)?;
-            *held += charge;
+            hold(m, held, charge)?;
             plans.insert(o.at, plan);
             if word.is_none() {
                 word = Some(word_decl(parts, m)?);
             }
         }
         for (&v, &plan) in &idweb {
-            m.charge(charge)?;
-            *held += charge;
+            hold(m, held, charge)?;
             plans.insert(v, plan);
         }
     }
     let mut sites = Vec::new();
     let mut escapes = Escapes::default();
+    // The calls that take a word or a table as an argument.
+    let mut passing: BTreeSet<InstId> = BTreeSet::new();
     if !seeds.is_empty() || !demand.is_empty() {
         let users = users
             .as_ref()
@@ -1318,8 +1400,7 @@ fn analyze(
             .copied()
             .chain(demand.iter().copied())
             .collect();
-        m.charge(work.len() * std::mem::size_of::<InstId>())?;
-        *held += work.len() * std::mem::size_of::<InstId>();
+        hold(m, held, work.len() * std::mem::size_of::<InstId>())?;
         let mut tried: BTreeSet<InstId> = BTreeSet::new();
         let mut ops = Vec::new();
         while let Some(v) = work.pop() {
@@ -1327,8 +1408,7 @@ fn analyze(
             if !tried.insert(v) {
                 continue;
             }
-            m.charge(std::mem::size_of::<InstId>() * 3)?;
-            *held += std::mem::size_of::<InstId>() * 3;
+            hold(m, held, std::mem::size_of::<InstId>() * 3)?;
             let inst = body
                 .insts
                 .get(v)
@@ -1338,8 +1418,7 @@ fn analyze(
             let member = if web.contains(&v) {
                 true
             } else if is_ptr(parts, inst.ty) && carried(&inst.kind, &mut ops) {
-                m.charge(ops.len() * std::mem::size_of::<InstId>() + charge)?;
-                *held += ops.len() * std::mem::size_of::<InstId>() + charge;
+                hold(m, held, ops.len() * std::mem::size_of::<InstId>() + charge)?;
                 work.extend(ops.iter().filter_map(|&x| match x {
                     Value::Inst(x) => Some(x),
                     _ => None,
@@ -1353,24 +1432,37 @@ fn analyze(
                         volatile: false,
                         atomic: None,
                         ..
-                    } if holds_fn_ptrs(body, parts, cx, *ptr) => Some(Plan::WordLoad),
+                    } if holds_fn_ptrs(body, parts, cx, *ptr)
+                        || constant_address(body, parts, cx, *ptr) =>
+                    {
+                        Some(Plan::WordLoad)
+                    }
                     InstKind::Cast {
                         op: CastOp::IntToPtr,
                         v: x,
                     } => {
-                        match value_ty(body, parts, cx, *x).and_then(|t| parts.types.int_bits(t)) {
+                        match body
+                            .value_ty(&parts.consts, cx.params, *x)
+                            .and_then(|t| parts.types.int_bits(t))
+                        {
                             Some(32) => Some(Plan::Forward(*x)),
                             Some(bits) if bits > 32 => Some(Plan::FromInt(CastOp::Trunc)),
                             Some(_) => Some(Plan::FromInt(CastOp::ZExt)),
                             None => None,
                         }
                     }
+                    InstKind::Call(call) => match call.callee {
+                        Callee::Direct(f) => cx.passing.words.get(&f).copied().map(|word| {
+                            passes = true;
+                            Plan::Param(word)
+                        }),
+                        _ => None,
+                    },
                     _ => None,
                 };
                 match plan {
                     Some(plan) => {
-                        m.charge(charge * 2)?;
-                        *held += charge * 2;
+                        hold(m, held, charge * 2)?;
                         plans.insert(v, plan);
                         web.insert(v);
                         true
@@ -1383,39 +1475,28 @@ fn analyze(
             if !member {
                 continue;
             }
-            for &u in users.of(v) {
+            for &u in users.get(v) {
                 let user = body
                     .insts
                     .get(u)
                     .ok_or_else(|| invariant("a user out of range"))?;
-                let carries = match &user.kind {
-                    InstKind::Phi { .. } | InstKind::Freeze(_) => true,
-                    InstKind::Select { c, .. } => *c != Value::Inst(v),
-                    InstKind::Cast {
-                        op: CastOp::Bitcast | CastOp::AddrSpaceCast,
-                        ..
-                    } => true,
-                    InstKind::ICmp {
-                        pred: IntPredicate::Eq | IntPredicate::Ne,
-                        a,
-                        b,
-                    } => {
-                        for x in [*a, *b] {
-                            if let Value::Inst(x) = x {
-                                if x != v {
-                                    m.charge(std::mem::size_of::<InstId>())?;
-                                    *held += std::mem::size_of::<InstId>();
-                                    work.push(x);
-                                }
+                if let InstKind::ICmp {
+                    pred: IntPredicate::Eq | IntPredicate::Ne,
+                    a,
+                    b,
+                } = user.kind
+                {
+                    for x in [a, b] {
+                        if let Value::Inst(x) = x {
+                            if x != v {
+                                hold(m, held, std::mem::size_of::<InstId>())?;
+                                work.push(x);
                             }
                         }
-                        false
                     }
-                    _ => false,
-                };
-                if carries && is_ptr(parts, user.ty) {
-                    m.charge(std::mem::size_of::<InstId>())?;
-                    *held += std::mem::size_of::<InstId>();
+                }
+                if carries(parts, user, v) {
+                    hold(m, held, std::mem::size_of::<InstId>())?;
                     work.push(u);
                 }
             }
@@ -1424,8 +1505,7 @@ fn analyze(
         // pointer from an argument) is no word either, and neither is what it carries on: it
         // stays a pointer, and the words it takes are escapes.
         let mut check: Vec<InstId> = web.iter().copied().collect();
-        m.charge(check.len() * std::mem::size_of::<InstId>())?;
-        *held += check.len() * std::mem::size_of::<InstId>();
+        hold(m, held, check.len() * std::mem::size_of::<InstId>())?;
         while let Some(v) = check.pop() {
             m.tick(1)?;
             if !web.contains(&v) {
@@ -1448,22 +1528,34 @@ fn analyze(
             });
             if !fine {
                 web.remove(&v);
-                for &u in users.of(v) {
+                for &u in users.get(v) {
                     if web.contains(&u) {
-                        m.charge(std::mem::size_of::<InstId>())?;
-                        *held += std::mem::size_of::<InstId>();
+                        hold(m, held, std::mem::size_of::<InstId>())?;
                         check.push(u);
                     }
                 }
             }
         }
+        let entry = |c: &Call| {
+            matches!(
+                c.callee,
+                Callee::Air {
+                    op: AirIntrinsic::FunctionTable(
+                        FunctionTable::GetFunctionPointer | FunctionTable::Word
+                    ),
+                    ..
+                }
+            )
+        };
+        m.tick(u32::try_from(body.insts.len()).unwrap_or(u32::MAX))?;
+        let entries =
+            (body.insts.values()).any(|i| matches!(&i.kind, InstKind::Call(c) if entry(c)));
         // Every use of every word.
         let mut refusals: BTreeMap<(Option<usize>, TypeId), FuncId> = BTreeMap::new();
         // The refused declaration of each return type a settled call has.
         let mut unfolded: BTreeMap<TypeId, FuncId> = BTreeMap::new();
         let members: Vec<InstId> = web.iter().copied().collect();
-        m.charge(members.len() * std::mem::size_of::<InstId>())?;
-        *held += members.len() * std::mem::size_of::<InstId>();
+        hold(m, held, members.len() * std::mem::size_of::<InstId>())?;
         for &v in &members {
             let inst = body
                 .insts
@@ -1474,12 +1566,11 @@ fn analyze(
                     InstKind::Cast { v: x, .. } => Plan::Forward(*x),
                     _ => Plan::Retype,
                 };
-                m.charge(charge)?;
-                *held += charge;
+                hold(m, held, charge)?;
                 slot.insert(plan);
             }
             let word = Value::Inst(v);
-            for &u in users.of(v) {
+            for &u in users.get(v) {
                 m.tick(1)?;
                 if web.contains(&u) {
                     continue;
@@ -1518,15 +1609,12 @@ fn analyze(
                     {
                         Some(Plan::WordStore)
                     }
-                    // A call through the word that does not also pass a word: a switch over the
-                    // functions it may hold. A word passed as an argument is an escape, whatever
-                    // the call.
-                    InstKind::Call(call)
-                        if !call
-                            .args
-                            .iter()
-                            .any(|x| matches!(x, Value::Inst(i) if web.contains(i))) =>
-                    {
+                    // A call through the word: a switch over the functions it may hold.
+                    InstKind::Call(call) => {
+                        if call.args.contains(&word) {
+                            hold(m, held, std::mem::size_of::<InstId>() * 2)?;
+                            passing.insert(u);
+                        }
                         match call.callee {
                             Callee::Indirect { callee, fn_ty } if callee == word => {
                                 if plans.contains_key(&u) {
@@ -1537,15 +1625,19 @@ fn analyze(
                                         Some(&d) => d,
                                         None => {
                                             let d = unfolded_decl(parts, stubs, user.ty, m)?;
-                                            m.charge(std::mem::size_of::<(TypeId, FuncId)>() * 2)?;
-                                            *held += std::mem::size_of::<(TypeId, FuncId)>() * 2;
+                                            hold(
+                                                m,
+                                                held,
+                                                std::mem::size_of::<(TypeId, FuncId)>() * 2,
+                                            )?;
                                             unfolded.insert(user.ty, d);
                                             d
                                         }
                                     };
                                     Some(Plan::Unfolded(decl))
                                 } else {
-                                    let r = reach((body, parts, stubs, cx), &plans, word, m, held)?;
+                                    let of = (body, &*parts, &*stubs, cx);
+                                    let r = reach(of, (&plans, entries), word, m, held)?;
                                     let site = site(
                                         (parts, stubs),
                                         cx,
@@ -1563,8 +1655,7 @@ fn analyze(
                                                     .is_some_and(|f| f.body.is_some())
                                             });
                                             let bytes = s.bytes();
-                                            m.charge(bytes)?;
-                                            *held += bytes;
+                                            hold(m, held, bytes)?;
                                             sites.push(s);
                                             Plan::Site(sites.len() - 1)
                                         }
@@ -1580,11 +1671,12 @@ fn analyze(
                 match plan {
                     Some(plan) => {
                         if let std::collections::btree_map::Entry::Vacant(slot) = plans.entry(u) {
-                            m.charge(charge)?;
-                            *held += charge;
+                            hold(m, held, charge)?;
                             slot.insert(plan);
                         }
                     }
+                    // Decided once every call through a word has its plan.
+                    None if passing.contains(&u) => {}
                     None => {
                         let words = |i: InstId| web.contains(&i) || idweb.contains_key(&i);
                         escapes.record((body, &words), (parts, stubs), u, m, held)?
@@ -1596,17 +1688,29 @@ fn analyze(
     // A function's address stored to memory: its word's 8 bytes.
     for &u in &addr_stores {
         if let std::collections::btree_map::Entry::Vacant(slot) = plans.entry(u) {
-            m.charge(charge)?;
-            *held += charge;
+            hold(m, held, charge)?;
             slot.insert(Plan::WordStore);
         }
     }
-    // Every use of every resource id: a table operation reading it, a member carrying it on,
-    // or a store of it (the id is the table's representation in memory), else an escape.
+    // Whether call `u` takes a word or a table it is given as an argument: a direct call, or one
+    // that becomes one.
+    let takes = |plans: &BTreeMap<InstId, Plan>, u: InstId, user: &Inst| match &user.kind {
+        InstKind::Call(call) => {
+            matches!(call.callee, Callee::Direct(_))
+                || matches!(
+                    plans.get(&u),
+                    Some(Plan::Direct(_) | Plan::Site(_) | Plan::Unfolded(_))
+                )
+        }
+        _ => false,
+    };
+    // Every use of every resource id: a table operation reading it, a member carrying it on, a
+    // store of it (the id is the table's representation in memory), or a call that takes it as an
+    // argument, else an escape.
     if let Some(users) = &users {
         let mut carried = Vec::new();
         for &v in idweb.keys() {
-            for &u in users.of(v) {
+            for &u in users.get(v) {
                 m.tick(1)?;
                 let user = body
                     .insts
@@ -1615,8 +1719,7 @@ fn analyze(
                 if let InstKind::Store { val, ptr, .. } = &user.kind {
                     if *val == Value::Inst(v) && *ptr != Value::Inst(v) {
                         if let std::collections::btree_map::Entry::Vacant(slot) = plans.entry(u) {
-                            m.charge(charge)?;
-                            *held += charge;
+                            hold(m, held, charge)?;
                             slot.insert(Plan::IdStore);
                         }
                         continue;
@@ -1649,6 +1752,11 @@ fn analyze(
                         let as_carried = carried.iter().filter(|&&x| x == Value::Inst(v)).count();
                         operands == as_carried
                     }
+                    _ if takes(&plans, u, user) => {
+                        hold(m, held, std::mem::size_of::<InstId>() * 2)?;
+                        passing.insert(u);
+                        true
+                    }
                     _ => false,
                 };
                 if !fine {
@@ -1658,6 +1766,39 @@ fn analyze(
             }
         }
     }
+    let mut passed: BTreeMap<InstId, Vec<Passed>> = BTreeMap::new();
+    for &u in &passing {
+        m.tick(1)?;
+        let user = body
+            .insts
+            .get(u)
+            .ok_or_else(|| invariant("a user out of range"))?;
+        if !takes(&plans, u, user) {
+            let words = |i: InstId| web.contains(&i) || idweb.contains_key(&i);
+            escapes.record((body, &words), (parts, stubs), u, m, held)?;
+            continue;
+        }
+        let InstKind::Call(call) = &user.kind else {
+            return Err(invariant("an argument of no call"));
+        };
+        // A settled call keeps none of its arguments.
+        if matches!(plans.get(&u), Some(Plan::Unfolded(_))) {
+            continue;
+        }
+        let mut taken: Vec<Passed> = Vec::new();
+        for &x in &call.args {
+            let Value::Inst(value) = x else { continue };
+            let table = !web.contains(&value);
+            let known = taken.iter().any(|t| t.value == value);
+            if known || (table && !idweb.contains_key(&value)) {
+                continue;
+            }
+            hold(m, held, std::mem::size_of::<Passed>())?;
+            taken.push(Passed { value, table });
+        }
+        hold(m, held, std::mem::size_of::<(InstId, Vec<Passed>)>() * 2)?;
+        passed.insert(u, taken);
+    }
     // A use of an unresolved stub's word (a word operand the rewrite replaces, or a `ptrtoint`
     // of its address) is refused where it survives ([`Escapes`]).
     let word_users = plans
@@ -1666,8 +1807,7 @@ fn analyze(
         .map(|(&u, _)| u)
         .chain(const_users.iter().copied())
         .collect::<Vec<_>>();
-    m.charge(word_users.len() * std::mem::size_of::<InstId>())?;
-    *held += word_users.len() * std::mem::size_of::<InstId>();
+    hold(m, held, word_users.len() * std::mem::size_of::<InstId>())?;
     for u in word_users {
         m.tick(1)?;
         let user = body
@@ -1698,17 +1838,19 @@ fn analyze(
         return Ok(None);
     }
     let words: BTreeSet<InstId> = web.iter().chain(idweb.keys()).copied().collect();
-    m.charge(words.len() * std::mem::size_of::<InstId>() * 2)?;
-    *held += words.len() * std::mem::size_of::<InstId>() * 2;
+    hold(m, held, words.len() * std::mem::size_of::<InstId>() * 2)?;
     Ok(Some(Analysis {
         plans,
         sites,
         calls,
+        passes,
         words,
         escapes,
+        passed,
         word,
         addrs,
         consts,
+        param_ids,
     }))
 }
 
@@ -1843,111 +1985,6 @@ fn site(
     Ok(Err(decl))
 }
 
-/// How many output instructions and blocks `plan` takes in place of one instruction of type
-/// `ty` (a call's switch opens `blocks` new blocks after its own).
-fn size_of(plan: Option<&Plan>, sites: &[Site], void: bool) -> Result<(u32, u32), Error> {
-    Ok(match plan {
-        None
-        | Some(
-            Plan::Retype
-            | Plan::Cmp
-            | Plan::Word(_)
-            | Plan::Direct(_)
-            | Plan::IdLoad
-            | Plan::IdRetype
-            | Plan::IdStore
-            | Plan::FromInt(_)
-            | Plan::Unfolded(_),
-        ) => (1, 0),
-        Some(Plan::Forward(_)) => (0, 0),
-        // The 8 bytes' load and the word's truncation; the word's extension and the store.
-        Some(Plan::WordLoad | Plan::WordStore) => (2, 0),
-        // Through the parameter: the word's address and load. By the id: the word's read.
-        Some(Plan::Size(TableRef::Param(_))) => (2, 0),
-        Some(Plan::Size(TableRef::Id(_))) => (1, 0),
-        Some(Plan::IsNull(_)) => (2, 0),
-        Some(Plan::Lookup {
-            table: TableRef::Param(_),
-            ..
-        }) => (4, 0),
-        Some(Plan::Lookup {
-            table: TableRef::Id(_),
-            ..
-        }) => (2, 0),
-        Some(Plan::Site(s)) => {
-            let n = u32::try_from(sites.get(*s).map_or(0, |s| s.arms.len()))
-                .map_err(|_| invariant("cases"))?;
-            // The switch, two per arm, the default's branch, and the continuation's phi.
-            (1 + 2 * n + 1 + u32::from(!void), n + 2)
-        }
-    })
-}
-
-/// Where the output puts each instruction's result and each block.
-struct Layout {
-    /// Per instruction: its result's output id (`u32::MAX` for none).
-    result: Vec<u32>,
-    /// Per block: its first output block and the one holding its terminator.
-    first: Vec<u32>,
-    last: Vec<u32>,
-}
-
-fn layout(
-    body: &Body,
-    parts: &ModuleParts,
-    a: &Analysis,
-    m: &mut Meter,
-    held: &mut usize,
-) -> Result<Layout, Error> {
-    let mut result = filled(m, held, body.insts.len(), u32::MAX)?;
-    let mut first = filled(m, held, body.blocks.len(), 0u32)?;
-    let mut last = filled(m, held, body.blocks.len(), 0u32)?;
-    let (mut ni, mut nb) = (0u32, 0u32);
-    let bump = |x: u32, by: u32| x.checked_add(by).ok_or_else(|| invariant("ids"));
-    for (b, block) in body.blocks.iter() {
-        m.tick(1)?;
-        if let Some(f) = first.get_mut(b.index()) {
-            *f = nb;
-        }
-        for i in block.inst_ids() {
-            let inst = body
-                .insts
-                .get(i)
-                .ok_or_else(|| invariant("instruction out of range"))?;
-            let void = matches!(parts.types.get(inst.ty), Some(Type::Void));
-            if let Some(decls) = a.escapes.markers.get(&i) {
-                // The refused calls before it.
-                let n = u32::try_from(decls.len()).map_err(|_| invariant("markers"))?;
-                ni = bump(ni, n)?;
-            }
-            let plan = a.plans.get(&i);
-            let (insts, blocks) = size_of(plan, &a.sites, void)?;
-            let at = match plan {
-                Some(Plan::Forward(_)) => None,
-                Some(Plan::Site(_)) => (!void).then(|| ni + insts - 1),
-                Some(Plan::Size(_) | Plan::IsNull(_) | Plan::Lookup { .. } | Plan::WordLoad) => {
-                    Some(ni + insts - 1)
-                }
-                _ => Some(ni),
-            };
-            if let (Some(at), Some(slot)) = (at, result.get_mut(i.index())) {
-                *slot = at;
-            }
-            ni = bump(ni, insts)?;
-            nb = bump(nb, blocks)?;
-        }
-        if let Some(l) = last.get_mut(b.index()) {
-            *l = nb;
-        }
-        nb = bump(nb, 1)?;
-    }
-    Ok(Layout {
-        result,
-        first,
-        last,
-    })
-}
-
 /// The constants and types the rewrite uses.
 struct Words {
     i32t: TypeId,
@@ -1991,44 +2028,17 @@ impl Words {
 struct Emit<'a> {
     body: &'a Body,
     a: &'a Analysis,
-    lay: &'a Layout,
     words: Words,
-    out: Body,
-    open: Option<(InstId, Option<crate::ir::Sym>)>,
+    out: Blocks,
+    /// The words and tables the instruction being emitted takes as arguments, each with the pointer
+    /// made of it ([`Passed`]).
+    given: Vec<(InstId, Value)>,
+    /// Each entry parameter's table with its resource id: the address of its words.
+    param_ids: Vec<(Value, Value)>,
+    renamed: Renamed,
 }
 
 impl Emit<'_> {
-    fn next_inst(&self) -> Result<u32, Error> {
-        u32::try_from(self.out.insts.len()).map_err(|_| invariant("instruction ids"))
-    }
-
-    fn next_block(&self) -> Result<u32, Error> {
-        u32::try_from(self.out.blocks.len()).map_err(|_| invariant("block ids"))
-    }
-
-    fn start(&mut self, name: Option<crate::ir::Sym>) -> Result<(), Error> {
-        if self.open.is_some() {
-            return Err(invariant("a segment is already open"));
-        }
-        self.open = Some((InstId::new(self.next_inst()?), name));
-        Ok(())
-    }
-
-    fn close(&mut self, m: &mut Meter) -> Result<(), Error> {
-        let (start, name) = self
-            .open
-            .take()
-            .ok_or_else(|| invariant("no open segment"))?;
-        let end = InstId::new(self.next_inst()?);
-        self.out.blocks.push(Block { start, end, name }, m)?;
-        Ok(())
-    }
-
-    fn push(&mut self, ty: TypeId, kind: InstKind, m: &mut Meter) -> Result<Value, Error> {
-        let id = self.out.push_inst(Inst { ty, kind }, m)?;
-        Ok(Value::Inst(id))
-    }
-
     /// The output value of operand `v`.
     fn map(&self, v: Value) -> Result<Value, Error> {
         let mut v = v;
@@ -2036,16 +2046,7 @@ impl Emit<'_> {
             match v {
                 Value::Inst(i) => match self.a.plans.get(&i) {
                     Some(Plan::Forward(next)) => v = *next,
-                    _ => {
-                        let id = self
-                            .lay
-                            .result
-                            .get(i.index())
-                            .copied()
-                            .filter(|&r| r != u32::MAX)
-                            .ok_or_else(|| invariant("a use of a value without a result"))?;
-                        return Ok(Value::Inst(InstId::new(id)));
-                    }
+                    _ => return Ok(self.renamed.value(v)),
                 },
                 Value::Const(c) => {
                     return Ok(Value::Const(self.a.consts.get(&c).copied().unwrap_or(c)));
@@ -2056,9 +2057,14 @@ impl Emit<'_> {
         Err(invariant("forwarded values form a cycle"))
     }
 
-    /// The output value of operand `v` of an instruction that takes no word: a word's operand
-    /// (only an escape has one) is `poison` of the word's pointer type ([`Escapes`]).
+    /// The output value of operand `v` of an instruction that takes no word: a call's argument is
+    /// the pointer made of the word, and any other word's operand (only an escape has one) is
+    /// `poison` of the word's pointer type ([`Escapes`]).
     fn plain(&self, v: Value) -> Result<Value, Error> {
+        let made = self.given.iter().find(|g| Value::Inst(g.0) == v);
+        if let Some(&(_, pointer)) = made {
+            return Ok(pointer);
+        }
         match v {
             Value::Inst(i) if self.a.words.contains(&i) => {
                 let ty = self
@@ -2100,8 +2106,10 @@ impl Emit<'_> {
     /// The output resource id of table operand `v`: an id-web value's, an `i64` an `inttoptr` made
     /// the table of, or the id of null (0), `undef`, or `poison`.
     fn id(&self, parts: &ModuleParts, v: Value) -> Result<Value, Error> {
-        let Value::Const(c) = self.map(v)? else {
-            return self.map(v);
+        let v = self.map(v)?;
+        let Value::Const(c) = v else {
+            let param = self.param_ids.iter().find(|(table, _)| *table == v);
+            return Ok(param.map_or(v, |&(_, id)| id));
         };
         let k = parts
             .consts
@@ -2118,77 +2126,43 @@ impl Emit<'_> {
         }))
     }
 
-    /// Word `k` of the table whose output resource id is `id` ([`FunctionTable::Word`]).
+    /// Word `k` of the table whose output resource id is `id` ([`FunctionTable::Word`]); of the
+    /// null table's id, the zero each of its words is, which SCCP folds.
     fn table_word(&mut self, id: Value, k: Value, m: &mut Meter) -> Result<Value, Error> {
+        if id == Value::Const(self.words.zero64) {
+            let zero = Value::Const(self.words.zero);
+            let kind = InstKind::bin(BinOp::Add, zero, zero);
+            return self.out.push(self.words.i32t, kind, m);
+        }
         let decl = self
             .a
             .word
             .ok_or_else(|| invariant("a table read by its id without its declaration"))?;
-        let call = Call {
-            callee: Callee::Air {
+        let call = InstKind::call(
+            Callee::Air {
                 decl,
                 op: AirIntrinsic::FunctionTable(FunctionTable::Word),
             },
-            args: Box::new([id, k]),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
-        };
-        self.push(self.words.i32t, InstKind::Call(Box::new(call)), m)
+            [id, k],
+        );
+        self.out.push(self.words.i32t, call, m)
     }
 
-    fn first(&self, b: BlockId) -> Result<BlockId, Error> {
-        self.lay
-            .first
-            .get(b.index())
-            .map(|&x| BlockId::new(x))
-            .ok_or_else(|| invariant("block out of range"))
-    }
-
-    fn last(&self, b: BlockId) -> Result<BlockId, Error> {
-        self.lay
-            .last
-            .get(b.index())
-            .map(|&x| BlockId::new(x))
-            .ok_or_else(|| invariant("block out of range"))
-    }
-
-    /// `kind` with its operands mapped by `f` and its block operands to their output blocks.
+    /// `kind` with its operands mapped by `f`, and its block operands marked as old ones
+    /// ([`UNBUILT`]), which [`emit`] replaces once every block is built.
     fn rewrite(
         &self,
         kind: &InstKind,
         f: &dyn Fn(&Self, Value) -> Result<Value, Error>,
     ) -> Result<InstKind, Error> {
         let mut kind = kind.clone();
-        let mut failed = None;
-        kind.for_each_value_mut(|v| match f(self, *v) {
-            Ok(n) => *v = n,
-            Err(e) => {
-                failed.get_or_insert(e);
+        kind.try_map_values(|v| f(self, v))?;
+        let old = |b: BlockId| BlockId::new(b.raw() | UNBUILT);
+        kind.try_map_successors(|b| Ok::<_, Error>(old(b)))?;
+        if let InstKind::Phi { incoming, .. } = &mut kind {
+            for (_, p) in incoming.iter_mut() {
+                *p = old(*p);
             }
-        });
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        match &mut kind {
-            InstKind::Br { dest, .. } => *dest = self.first(*dest)?,
-            InstKind::CondBr { t, f, .. } => {
-                *t = self.first(*t)?;
-                *f = self.first(*f)?;
-            }
-            InstKind::Switch { default, cases, .. } => {
-                *default = self.first(*default)?;
-                for (_, b) in cases.iter_mut() {
-                    *b = self.first(*b)?;
-                }
-            }
-            InstKind::Phi { incoming, .. } => {
-                for (_, p) in incoming.iter_mut() {
-                    *p = self.last(*p)?;
-                }
-            }
-            _ => {}
         }
         Ok(kind)
     }
@@ -2202,7 +2176,10 @@ fn emit(
     m: &mut Meter,
     held: &mut usize,
 ) -> Result<Body, Error> {
-    let lay = layout(body, parts, a, m, held)?;
+    // Per old block: its first output block and the one that holds its terminator.
+    let mut ends = Vec::new();
+    m.reserve_exact(&mut ends, body.blocks.len())?;
+    *held = held.saturating_add(std::mem::size_of::<(BlockId, BlockId)>() * body.blocks.len());
     let words = Words::new(parts, m)?;
     let void = parts
         .types
@@ -2213,10 +2190,11 @@ fn emit(
     let mut e = Emit {
         body,
         a,
-        lay: &lay,
         words,
-        out: Body::default(),
-        open: None,
+        out: Blocks::default(),
+        given: Vec::new(),
+        param_ids: Vec::new(),
+        renamed: Renamed::new(body, m, held)?,
     };
     let table_ty = |table: Value| -> Result<TypeId, Error> {
         match table {
@@ -2228,104 +2206,100 @@ fn emit(
             _ => Err(invariant("a table that is not a parameter")),
         }
     };
-    for (b, block) in body.blocks.iter() {
+    for (_, block) in body.blocks.iter() {
         m.tick(1)?;
-        if e.first(b)?.raw() != e.next_block()? {
-            return Err(invariant("devirtualized block offsets disagree"));
+        let first = e.out.open(block.name)?;
+        if a.param_ids && ends.is_empty() {
+            for t in cx.tables {
+                let table = Value::Arg(ArgIdx::new(t.arg));
+                let cast = InstKind::cast(CastOp::PtrToInt, table);
+                let id = e.out.push(e.words.i64t, cast, m)?;
+                e.param_ids.push((table, id));
+            }
         }
-        e.start(block.name)?;
         for i in block.inst_ids() {
             m.tick(1)?;
             let inst = body
                 .insts
                 .get(i)
                 .ok_or_else(|| invariant("instruction out of range"))?;
-            let load = |ptr: Value| InstKind::Load {
-                ptr,
-                align,
-                volatile: false,
-                atomic: None,
-                range: None,
-                speculative: false,
-            };
+            let load = |ptr: Value| InstKind::load(ptr, align);
             for &decl in a.escapes.markers.get(&i).into_iter().flatten() {
-                let marker = Call {
-                    callee: Callee::Direct(decl),
-                    args: Box::new([]),
-                    fmf: FastMath::NONE,
-                    tail: TailKind::None,
-                    attrs: None,
-                    range: None,
-                };
-                e.push(void, InstKind::Call(Box::new(marker)), m)?;
+                let marker = InstKind::call(Callee::Direct(decl), []);
+                e.out.push(void, marker, m)?;
             }
-            match a.plans.get(&i).copied() {
+            e.given.clear();
+            for p in a.passed.get(&i).into_iter().flatten() {
+                let ty = body
+                    .insts
+                    .get(p.value)
+                    .map(|w| w.ty)
+                    .ok_or_else(|| invariant("a word out of range"))?;
+                let v = Value::Inst(p.value);
+                let cast = InstKind::cast(
+                    CastOp::IntToPtr,
+                    match p.table {
+                        true => e.id(parts, v)?,
+                        false => e.word(parts, v)?,
+                    },
+                );
+                let pointer = e.out.push(ty, cast, m)?;
+                e.given.push((p.value, pointer));
+            }
+            let value = match a.plans.get(&i).copied() {
                 None => {
                     let kind = e.rewrite(&inst.kind, &|e, v| e.plain(v))?;
-                    e.push(inst.ty, kind, m)?;
+                    e.out.push(inst.ty, kind, m)?
                 }
-                Some(Plan::Forward(_)) => {}
+                Some(Plan::Forward(_)) => continue,
                 Some(Plan::Retype) => {
                     let kind = e.rewrite(&inst.kind, &|e, v| match (&inst.kind, v) {
                         // A `select`'s condition is no word.
                         (InstKind::Select { c, .. }, v) if v == *c => e.map(v),
                         _ => e.word(parts, v),
                     })?;
-                    e.push(e.words.i32t, kind, m)?;
+                    e.out.push(e.words.i32t, kind, m)?
                 }
                 Some(Plan::Cmp) => {
                     let kind = e.rewrite(&inst.kind, &|e, v| e.word(parts, v))?;
-                    e.push(inst.ty, kind, m)?;
+                    e.out.push(inst.ty, kind, m)?
                 }
                 Some(Plan::Word(op)) => {
                     let InstKind::Cast { v, .. } = inst.kind else {
                         return Err(invariant("a pointer word that is no cast"));
                     };
                     let v = e.map(v)?;
-                    e.push(inst.ty, InstKind::Cast { op, v }, m)?;
+                    e.out.push(inst.ty, InstKind::cast(op, v), m)?
                 }
                 Some(Plan::Size(TableRef::Id(table))) => {
                     let id = e.id(parts, table)?;
-                    e.table_word(id, Value::Const(e.words.size_word32), m)?;
+                    e.table_word(id, Value::Const(e.words.size_word32), m)?
                 }
                 Some(Plan::IsNull(TableRef::Id(table))) => {
                     let id = e.id(parts, table)?;
                     let w = e.table_word(id, Value::Const(e.words.zero), m)?;
-                    let cmp = InstKind::ICmp {
-                        pred: IntPredicate::Eq,
-                        a: w,
-                        b: Value::Const(e.words.zero),
-                    };
-                    e.push(inst.ty, cmp, m)?;
+                    let cmp = InstKind::icmp(IntPredicate::Eq, w, Value::Const(e.words.zero));
+                    e.out.push(inst.ty, cmp, m)?
                 }
                 Some(Plan::Lookup {
                     table: TableRef::Id(table),
                     index,
                 }) => {
                     let id = e.id(parts, table)?;
-                    let k = InstKind::BinOp {
-                        op: BinOp::Add,
-                        flags: IntFlags::NONE,
-                        fmf: FastMath::NONE,
-                        a: e.map(index)?,
-                        b: Value::Const(e.words.first_entry32),
-                    };
-                    let k = e.push(e.words.i32t, k, m)?;
-                    e.table_word(id, k, m)?;
+                    let k = InstKind::bin(
+                        BinOp::Add,
+                        e.map(index)?,
+                        Value::Const(e.words.first_entry32),
+                    );
+                    let k = e.out.push(e.words.i32t, k, m)?;
+                    e.table_word(id, k, m)?
                 }
                 Some(Plan::IdLoad) => {
                     let InstKind::Load { ptr, align, .. } = inst.kind else {
                         return Err(invariant("a table load that is no load"));
                     };
-                    let kind = InstKind::Load {
-                        ptr: e.plain(ptr)?,
-                        align,
-                        volatile: false,
-                        atomic: None,
-                        range: None,
-                        speculative: false,
-                    };
-                    e.push(e.words.i64t, kind, m)?;
+                    let kind = InstKind::load(e.plain(ptr)?, align);
+                    e.out.push(e.words.i64t, kind, m)?
                 }
                 Some(Plan::IdRetype) => {
                     let kind = e.rewrite(&inst.kind, &|e, v| match (&inst.kind, v) {
@@ -2333,33 +2307,31 @@ fn emit(
                         (InstKind::Select { c, .. }, v) if v == *c => e.map(v),
                         _ => e.id(parts, v),
                     })?;
-                    e.push(e.words.i64t, kind, m)?;
+                    e.out.push(e.words.i64t, kind, m)?
                 }
                 Some(Plan::WordLoad) => {
                     let InstKind::Load { ptr, align, .. } = inst.kind else {
                         return Err(invariant("a function pointer's load that is no load"));
                     };
-                    let kind = InstKind::Load {
-                        ptr: e.plain(ptr)?,
-                        align,
-                        volatile: false,
-                        atomic: None,
-                        range: None,
-                        speculative: false,
+                    let kind = InstKind::load(e.plain(ptr)?, align);
+                    let wide = e.out.push(e.words.i64t, kind, m)?;
+                    let cast = InstKind::cast(CastOp::Trunc, wide);
+                    e.out.push(e.words.i32t, cast, m)?
+                }
+                Some(Plan::Param(word)) => {
+                    let ty = match is_fn_ptr(parts, inst.ty) {
+                        true => e.words.i32t,
+                        false => e.words.i64t,
                     };
-                    let wide = e.push(e.words.i64t, kind, m)?;
-                    let cast = InstKind::Cast {
-                        op: CastOp::Trunc,
-                        v: wide,
-                    };
-                    e.push(e.words.i32t, cast, m)?;
+                    let kind = InstKind::call(Callee::Direct(word), []);
+                    e.out.push(ty, kind, m)?
                 }
                 Some(Plan::FromInt(op)) => {
                     let InstKind::Cast { v, .. } = inst.kind else {
                         return Err(invariant("an integer's pointer that is no cast"));
                     };
                     let v = e.map(v)?;
-                    e.push(e.words.i32t, InstKind::Cast { op, v }, m)?;
+                    e.out.push(e.words.i32t, InstKind::cast(op, v), m)?
                 }
                 Some(Plan::WordStore) => {
                     let InstKind::Store {
@@ -2372,11 +2344,8 @@ fn emit(
                     else {
                         return Err(invariant("a function pointer's store that is no store"));
                     };
-                    let cast = InstKind::Cast {
-                        op: CastOp::ZExt,
-                        v: e.word(parts, val)?,
-                    };
-                    let wide = e.push(e.words.i64t, cast, m)?;
+                    let cast = InstKind::cast(CastOp::ZExt, e.word(parts, val)?);
+                    let wide = e.out.push(e.words.i64t, cast, m)?;
                     let kind = InstKind::Store {
                         val: wide,
                         ptr: e.plain(ptr)?,
@@ -2384,7 +2353,7 @@ fn emit(
                         volatile,
                         atomic,
                     };
-                    e.push(inst.ty, kind, m)?;
+                    e.out.push(inst.ty, kind, m)?
                 }
                 Some(Plan::IdStore) => {
                     let InstKind::Store {
@@ -2404,7 +2373,7 @@ fn emit(
                         volatile,
                         atomic,
                     };
-                    e.push(inst.ty, kind, m)?;
+                    e.out.push(inst.ty, kind, m)?
                 }
                 Some(Plan::Size(TableRef::Param(table))) => {
                     let ptr = table_ty(table)?;
@@ -2414,44 +2383,31 @@ fn emit(
                         indices: Box::new([Value::Const(e.words.size_word)]),
                         inbounds: true,
                     };
-                    let at = e.push(ptr, gep, m)?;
-                    e.push(inst.ty, load(at), m)?;
+                    let at = e.out.push(ptr, gep, m)?;
+                    e.out.push(inst.ty, load(at), m)?
                 }
                 Some(Plan::IsNull(TableRef::Param(table))) => {
-                    let w = e.push(e.words.i32t, load(e.map(table)?), m)?;
-                    let cmp = InstKind::ICmp {
-                        pred: IntPredicate::Eq,
-                        a: w,
-                        b: Value::Const(e.words.zero),
-                    };
-                    e.push(inst.ty, cmp, m)?;
+                    let w = e.out.push(e.words.i32t, load(e.map(table)?), m)?;
+                    let cmp = InstKind::icmp(IntPredicate::Eq, w, Value::Const(e.words.zero));
+                    e.out.push(inst.ty, cmp, m)?
                 }
                 Some(Plan::Lookup {
                     table: TableRef::Param(table),
                     index,
                 }) => {
                     let ptr = table_ty(table)?;
-                    let wide = InstKind::Cast {
-                        op: CastOp::ZExt,
-                        v: e.map(index)?,
-                    };
-                    let wide = e.push(e.words.i64t, wide, m)?;
-                    let word = InstKind::BinOp {
-                        op: BinOp::Add,
-                        flags: IntFlags::NONE,
-                        fmf: FastMath::NONE,
-                        a: wide,
-                        b: Value::Const(e.words.first_entry),
-                    };
-                    let word = e.push(e.words.i64t, word, m)?;
+                    let wide = InstKind::cast(CastOp::ZExt, e.map(index)?);
+                    let wide = e.out.push(e.words.i64t, wide, m)?;
+                    let word = InstKind::bin(BinOp::Add, wide, Value::Const(e.words.first_entry));
+                    let word = e.out.push(e.words.i64t, word, m)?;
                     let gep = InstKind::Gep {
                         src_ty: e.words.i32t,
                         base: e.map(table)?,
                         indices: Box::new([word]),
                         inbounds: true,
                     };
-                    let at = e.push(ptr, gep, m)?;
-                    e.push(e.words.i32t, load(at), m)?;
+                    let at = e.out.push(ptr, gep, m)?;
+                    e.out.push(e.words.i32t, load(at), m)?
                 }
                 Some(Plan::Direct(f)) => {
                     let InstKind::Call(call) = &inst.kind else {
@@ -2460,7 +2416,7 @@ fn emit(
                     let mut call = call.clone();
                     call.callee = Callee::Direct(f);
                     let kind = e.rewrite(&InstKind::Call(call), &|e, v| e.plain(v))?;
-                    e.push(inst.ty, kind, m)?;
+                    e.out.push(inst.ty, kind, m)?
                 }
                 Some(Plan::Unfolded(decl)) => {
                     let InstKind::Call(call) = &inst.kind else {
@@ -2469,15 +2425,8 @@ fn emit(
                     let Callee::Indirect { callee, .. } = call.callee else {
                         return Err(invariant("a settled call that is not indirect"));
                     };
-                    let kind = Call {
-                        callee: Callee::Direct(decl),
-                        args: Box::new([e.map(callee)?]),
-                        fmf: FastMath::NONE,
-                        tail: TailKind::None,
-                        attrs: None,
-                        range: None,
-                    };
-                    e.push(inst.ty, InstKind::Call(Box::new(kind)), m)?;
+                    let kind = InstKind::call(Callee::Direct(decl), [e.map(callee)?]);
+                    e.out.push(inst.ty, kind, m)?
                 }
                 Some(Plan::Site(s)) => {
                     let InstKind::Call(call) = &inst.kind else {
@@ -2491,7 +2440,7 @@ fn emit(
                         .get(s)
                         .ok_or_else(|| invariant("a site out of range"))?;
                     let n = u32::try_from(site.arms.len()).map_err(|_| invariant("cases"))?;
-                    let arm0 = e.next_block()? + 1;
+                    let arm0 = e.out.current()?.raw() + 1;
                     let default = BlockId::new(arm0 + n);
                     let cont = BlockId::new(arm0 + n + 1);
                     let to = |arm: usize| {
@@ -2511,8 +2460,8 @@ fn emit(
                         cases,
                         hints: None,
                     };
-                    e.push(void, switch, m)?;
-                    e.close(m)?;
+                    e.out.push(void, switch, m)?;
+                    e.out.close(m)?;
                     let returns = inst.ty != void;
                     // The join's PHI, when the call returns: its incoming list is its operand
                     // list, charged once, by `push_inst` as the PHI is pushed. A `void` call has
@@ -2520,7 +2469,7 @@ fn emit(
                     let mut incoming =
                         Vec::with_capacity(if returns { site.arms.len() + 1 } else { 0 });
                     for (a, arm) in site.arms.iter().zip(arm0..) {
-                        e.start(None)?;
+                        e.out.open(None)?;
                         let mut direct: Box<Call> = call.clone();
                         direct.callee = Callee::Direct(a.callee);
                         let mut kind = e.rewrite(&InstKind::Call(direct), &|e, v| e.plain(v))?;
@@ -2531,8 +2480,8 @@ fn emit(
                             args.extend(c.args.iter().copied());
                             c.args = args.into_boxed_slice();
                         }
-                        let r = e.push(inst.ty, kind, m)?;
-                        e.push(
+                        let r = e.out.push(inst.ty, kind, m)?;
+                        e.out.push(
                             void,
                             InstKind::Br {
                                 dest: cont,
@@ -2540,13 +2489,13 @@ fn emit(
                             },
                             m,
                         )?;
-                        e.close(m)?;
+                        e.out.close(m)?;
                         if returns {
                             incoming.push((r, BlockId::new(arm)));
                         }
                     }
-                    e.start(None)?;
-                    e.push(
+                    e.out.open(None)?;
+                    e.out.push(
                         void,
                         InstKind::Br {
                             dest: cont,
@@ -2554,32 +2503,41 @@ fn emit(
                         },
                         m,
                     )?;
-                    e.close(m)?;
-                    e.start(None)?;
-                    if returns {
-                        // The default calls nothing: its result is zero.
-                        let zero = site
-                            .zero
-                            .ok_or_else(|| invariant("a call without a zero"))?;
-                        incoming.push((Value::Const(zero), default));
-                        let phi = InstKind::Phi {
-                            incoming: incoming.into_boxed_slice(),
-                            fmf: FastMath::NONE,
-                        };
-                        e.push(inst.ty, phi, m)?;
+                    e.out.close(m)?;
+                    e.out.open(None)?;
+                    if !returns {
+                        continue;
                     }
+                    // The default calls nothing: its result is zero.
+                    let zero = site
+                        .zero
+                        .ok_or_else(|| invariant("a call without a zero"))?;
+                    incoming.push((Value::Const(zero), default));
+                    let phi = InstKind::Phi {
+                        incoming: incoming.into_boxed_slice(),
+                        fmf: FastMath::NONE,
+                    };
+                    e.out.push(inst.ty, phi, m)?
                 }
+            };
+            e.renamed.set(i, value);
+        }
+        ends.push((first, e.out.close(m)?));
+    }
+    let end = |b: BlockId| match b.raw() & UNBUILT {
+        0 => Ok((b, b)),
+        _ => (ends.get(BlockId::new(b.raw() ^ UNBUILT).index()).copied())
+            .ok_or_else(|| invariant("block out of range")),
+    };
+    let blocks = |kind: &mut InstKind| {
+        kind.try_map_successors(|b| end(b).map(|(first, _)| first))?;
+        if let InstKind::Phi { incoming, .. } = kind {
+            for (_, p) in incoming.iter_mut() {
+                *p = end(*p)?.1;
             }
         }
-        e.close(m)?;
-        if e.last(b)?.raw() + 1 != e.next_block()? {
-            return Err(invariant("devirtualized block offsets disagree"));
-        }
-    }
-    for (i, &r) in lay.result.iter().enumerate() {
-        if r != u32::MAX && r as usize >= e.out.insts.len() {
-            return Err(invariant(&format!("result {i} past the body")));
-        }
-    }
-    Ok(e.out)
+        Ok(())
+    };
+    e.renamed.fill(&mut e.out.body, blocks, m)?;
+    Ok(e.out.body)
 }

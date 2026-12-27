@@ -50,6 +50,26 @@ pub(crate) struct Face {
 }
 
 impl Tests {
+    /// Those of Metal's default state ([`Tests::of`] of a default descriptor), under which nothing
+    /// is tested.
+    pub(crate) const DEFAULT: Tests = {
+        let face = Face {
+            fail: vk::StencilOp::KEEP,
+            pass: vk::StencilOp::KEEP,
+            depth_fail: vk::StencilOp::KEEP,
+            compare: vk::CompareOp::ALWAYS,
+            compare_mask: u32::MAX,
+            write_mask: u32::MAX,
+        };
+        Tests {
+            depth_test: false,
+            depth_write: false,
+            depth_compare: vk::CompareOp::ALWAYS,
+            stencil: false,
+            faces: [face, face],
+        }
+    };
+
     /// The depth test's part: whether it runs, whether it writes, and its compare operation.
     pub(crate) fn depth(&self) -> (bool, bool, vk::CompareOp) {
         (self.depth_test, self.depth_write, self.depth_compare)
@@ -58,6 +78,24 @@ impl Tests {
     /// The stencil test's part: whether it runs, and each face's state.
     pub(crate) fn stencil(&self) -> (bool, [Face; 2]) {
         (self.stencil, self.faces)
+    }
+
+    /// The aspects of a pass's depth and stencil attachment a draw under the tests may write: the
+    /// depth where a fragment that passes writes it, the stencil where an operation of a face
+    /// changes it.
+    pub(crate) fn writes(&self) -> vk::ImageAspectFlags {
+        let mut writes = vk::ImageAspectFlags::empty();
+        if self.depth_test && self.depth_write {
+            writes |= vk::ImageAspectFlags::DEPTH;
+        }
+        let changes = |face: &Face| {
+            face.write_mask != 0
+                && [face.fail, face.pass, face.depth_fail] != [vk::StencilOp::KEEP; 3]
+        };
+        if self.stencil && self.faces.iter().any(changes) {
+            writes |= vk::ImageAspectFlags::STENCIL;
+        }
+        writes
     }
 
     /// The tests of `descriptor`, by the translator's mapping.
@@ -86,7 +124,7 @@ impl Tests {
 pub(crate) const EVERY_FRAGMENT: u32 = 8;
 
 /// The most draws one draw takes: its first, one per stencil bit, and its depth's.
-const MOST_DRAWS: usize = 10;
+pub(crate) const MOST_DRAWS: usize = 10;
 
 /// One of the draws a draw takes through a pipeline whose fragment function's stencil output is
 /// drawn by bits (`RuntimeFact::StencilBitDraws`, on a device without

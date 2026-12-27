@@ -5,38 +5,23 @@
 //! each branch's handle as a 64-bit integer: an element of a handle array as a plain integer load
 //! through its address, a constexpr sampler or a handle parameter as the `ptrtoint` of its pointer.
 //! It merges the integers in a `phi` or a `select`, and every use of the merged integer is an
-//! `inttoptr` back to a handle. The integer is never observed, so each `inttoptr` is the handle of
-//! the branch taken (`lower::access::handle`'s handle words), and each operation through it a
-//! switch over the candidates of every branch, as for the same merge of the handles themselves.
+//! `inttoptr` back to a handle. The integer is never observed, so canonicalization makes the merge
+//! one of the handles (`canon::handle_words`), and each operation through it is a switch over the
+//! candidates of every branch.
 //! `sampler_pointer_join` is that merge of the handles: the form today's frontend writes for
 //! `sampler_word_join`, a `phi` of the element's sampler and the constexpr sampler's state.
-//!
-//! `llvm-as` assembles the fixture; a missing tool skips visibly.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use crate::device::DeviceProfile;
+use crate::air::ir::{CastOp, Inst, InstKind};
 use crate::error::{AccessCause, Cause, Error, Feature, LowerFamily, Unsupported};
 use crate::library::FunctionConstantValues;
 use crate::pipeline::testing::{
-    compile, fixtures_dir, link_and_validate, llvm_assemble, meter, profile, specialized_entry,
-    AssembleError,
+    compile, fixtures_dir, link_and_validate, llvm_assemble, llvm_assemble_text, meter, profile,
+    specialized_entry, uses,
 };
 use crate::spirv::testing::committed_profiles;
 
-use super::engine_handles::uses;
-
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&fixtures_dir().join("kernel_handle_word_joins.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => {
-            panic!("llvm-as rejected kernel_handle_word_joins: {why}")
-        }
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&fixtures_dir().join("kernel_handle_word_joins.ll"))
 }
 
 /// The fixture's entries.
@@ -50,7 +35,7 @@ const JOINS: [&str; 4] = [
 /// Every entry compiles, links, and validates on every committed profile.
 #[test]
 fn handles_merged_at_a_join_compile_on_every_profile() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let mut failed = Vec::new();
     for (stem, p) in committed_profiles().expect("profiles") {
         for entry in JOINS {
@@ -66,8 +51,8 @@ fn handles_merged_at_a_join_compile_on_every_profile() {
 }
 
 /// The fixture's text with entry `entry`'s body edited (each `(from, to)` must occur once in it),
-/// assembled; `None` (skipped visibly) without `llvm-as`.
-fn variant(entry: &str, edits: &[(&str, &str)]) -> Option<Vec<u8>> {
+/// assembled.
+fn variant(entry: &str, edits: &[(&str, &str)]) -> Vec<u8> {
     let text = fixture_text();
     let start = text.find(&format!("define void @{entry}(")).expect("entry");
     let end = text[start..]
@@ -79,35 +64,12 @@ fn variant(entry: &str, edits: &[(&str, &str)]) -> Option<Vec<u8>> {
         assert_eq!(body.matches(from).count(), 1, "{entry}: {from}");
         body = body.replacen(from, to, 1);
     }
-    assemble_text(entry, &format!("{}{body}{}", &text[..start], &text[end..]))
+    llvm_assemble_text(&format!("{}{body}{}", &text[..start], &text[end..]))
 }
 
 /// The fixture's text.
 fn fixture_text() -> String {
     std::fs::read_to_string(fixtures_dir().join("kernel_handle_word_joins.ll")).expect("fixture")
-}
-
-/// `text` assembled in a scratch directory of its own; `None` (skipped visibly) without `llvm-as`.
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-handle-words-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
 }
 
 /// The sampler entries over an `array<sampler, 8>` (the fixture's is of one, the most the authored
@@ -136,9 +98,7 @@ fn a_sampler_word_at_a_run_time_index_of_eight_compiles_on_every_profile() {
         assert_eq!(text.matches(from).count(), n, "{from}");
         text = text.replace(from, to);
     }
-    let Some(bc) = assemble_text("eight_samplers", &text) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&text);
     let mut failed = Vec::new();
     for (stem, p) in committed_profiles().expect("profiles") {
         for entry in [
@@ -173,12 +133,12 @@ fn refusal(bc: &[u8], entry: &str) -> Unsupported {
     }
 }
 
-/// Each merge is held as the handle index: the element's load is the element (the sampler
-/// array's one, the texture array's clamped one at its run-time index), the merge a handle `select`
-/// or a copy into the phi, and each `inttoptr` a copy of it.
+/// Each merge is one of handles: the element's load is the element (the sampler array's one, the
+/// texture array's clamped one at its run-time index), the merge a handle `select` or `phi`, and no
+/// conversion is left to copy one.
 #[test]
 fn merged_handle_words_are_handle_indices() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let p = profile("moltenvk-m3").expect("profile");
     for entry in JOINS {
         let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{entry}: {e}"));
@@ -189,16 +149,9 @@ fn merged_handle_words_are_handle_indices() {
             "{entry}"
         );
         assert_eq!(uses(&a, "access.handle.array_load"), 1 - clamped, "{entry}");
-        let (select, copies) = match entry {
-            // The merged integer's `inttoptr`.
-            "sampler_word_join" => (0, 1),
-            "sampler_word_select" => (1, 1),
-            // The texture parameter's `ptrtoint`, and the merged integer's `inttoptr`.
-            "texture_word_join" => (0, 2),
-            _ => (0, 0),
-        };
+        let select = u32::from(entry == "sampler_word_select");
         assert_eq!(uses(&a, "access.handle.select"), select, "{entry}");
-        assert_eq!(uses(&a, "access.handle.copy"), copies, "{entry}");
+        assert_eq!(uses(&a, "access.handle.copy"), 0, "{entry}");
     }
 }
 
@@ -213,9 +166,7 @@ fn an_observed_handle_word_is_refused() {
     );
     let store = format!("{phi}\n  store i64 %bits, ptr addrspace(1) %out, align 8");
     for (what, edit) in [("arithmetic", arith), ("store", store)] {
-        let Some(bc) = variant("sampler_word_join", &[(phi, &edit)]) else {
-            return;
-        };
+        let bc = variant("sampler_word_join", &[(phi, &edit)]);
         let u = refusal(&bc, "sampler_word_join");
         assert_eq!(u.feature, Feature::Lowering(LowerFamily::Access), "{what}");
         assert_eq!(
@@ -232,7 +183,7 @@ fn an_observed_handle_word_is_refused() {
 /// resource ID. Each web has a live sink (each sampler samples), and the same two webs with no
 /// instruction observing them compile, so the refusals are the observation's. The refusal alone
 /// cannot tell one web spoiled from both, as the other's sink refuses the module either way, so
-/// the memory analysis's webs are counted too: two with no instruction observing them, none in
+/// the conversions left are counted too: none with no instruction observing them, every one in
 /// each observing form.
 #[test]
 fn every_handle_web_an_instruction_observes_is_refused() {
@@ -272,24 +223,25 @@ fn every_handle_web_an_instruction_observes_is_refused() {
     // Every form is compiled and every wrong answer named, so one run says which forms the
     // translator took.
     let mut wrong = Vec::new();
-    let Some(bc) = variant(
+    let bc = variant(
         "sampler_word_select",
         &[(at, &second), (first_sample, &second_sample)],
-    ) else {
-        return;
-    };
+    );
     if let Err(error) = compile(&bc, "sampler_word_select", &p) {
         wrong.push(format!(
             "two webs no instruction observes: refused: {error}"
         ));
     }
-    let found = webs(&bc, "sampler_word_select", &p);
-    if found != 2 {
-        wrong.push(format!("two webs no instruction observes: {found} webs"));
+    let left = conversions(&bc, "sampler_word_select");
+    if left != 0 {
+        wrong.push(format!(
+            "two webs no instruction observes: {left} conversions left"
+        ));
     }
-    for (what, edits) in [
+    for (what, sinks, edits) in [
         (
             "two webs compared",
+            2,
             vec![
                 (at, compare("%bits", "%bits2")),
                 (first_sample, second_sample.clone()),
@@ -297,6 +249,7 @@ fn every_handle_web_an_instruction_observes_is_refused() {
         ),
         (
             "two webs compared the other way round",
+            2,
             vec![
                 (at, compare("%bits2", "%bits")),
                 (first_sample, second_sample.clone()),
@@ -304,17 +257,20 @@ fn every_handle_web_an_instruction_observes_is_refused() {
         ),
         (
             "the difference of two webs",
+            2,
             vec![(at, difference), (first_sample, second_sample.clone())],
         ),
-        ("one web compared with a raw resource ID", vec![(at, raw)]),
+        (
+            "one web compared with a raw resource ID",
+            1,
+            vec![(at, raw)],
+        ),
     ] {
         let edits: Vec<(&str, &str)> = edits.iter().map(|(a, e)| (*a, e.as_str())).collect();
-        let Some(bc) = variant("sampler_word_select", &edits) else {
-            return;
-        };
-        let found = webs(&bc, "sampler_word_select", &p);
-        if found != 0 {
-            wrong.push(format!("{what}: {found} webs left"));
+        let bc = variant("sampler_word_select", &edits);
+        let left = conversions(&bc, "sampler_word_select");
+        if left != sinks {
+            wrong.push(format!("{what}: {left} conversions left, not {sinks}"));
         }
         match compile(&bc, "sampler_word_select", &p) {
             Err(Error::Unsupported(u)) if (&u.feature, &u.cause) == (&want.0, &want.1) => {}
@@ -325,17 +281,31 @@ fn every_handle_web_an_instruction_observes_is_refused() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The word webs the memory analysis finds in entry `name` of `bc` (`memory::provenance::WordWebs`).
-fn webs(bc: &[u8], name: &str, p: &DeviceProfile) -> u32 {
-    let m = &mut meter();
-    let consts = FunctionConstantValues::defaults();
-    let e = specialized_entry(bc, name, &consts, &[], m).expect("entry");
-    let memory = crate::memory::plan::analyze_memory(&e, p, m).expect("memory plan");
-    memory.words.count()
+/// The integers made pointers in entry `name` of `bc`, canonical.
+fn conversions(bc: &[u8], name: &str) -> usize {
+    let e = specialized_entry(
+        bc,
+        name,
+        &FunctionConstantValues::defaults(),
+        &[],
+        &mut meter(),
+    )
+    .expect("entry");
+    let body = e.module.func(e.func).and_then(|f| f.body.as_ref());
+    let made = |i: &Inst| {
+        let op = CastOp::IntToPtr;
+        matches!(i.kind, InstKind::Cast { op: of, .. } if of == op)
+    };
+    body.expect("body")
+        .insts
+        .values()
+        .filter(|i| made(i))
+        .count()
 }
 
-/// A web that merges a sampler's bits with a texture's, or whose `inttoptr` makes a texture of a
-/// sampler's bits, mixes two classes in one handle: refused, never guessed.
+/// A `phi` of a sampler's bits and a texture's, which stays an integer, is no sampler; and an
+/// `inttoptr` that makes a texture of a sampler's bits mixes two classes in one handle: both are
+/// refused, never guessed.
 #[test]
 fn a_handle_word_of_another_class_is_refused() {
     let mixed = [
@@ -358,15 +328,14 @@ fn a_handle_word_of_another_class_is_refused() {
             "ptr addrspace(1) readonly captures(none) %s, ptr addrspace(2) readonly captures(none) @__air_sampler_state,",
         ),
     ];
+    let access = Feature::Lowering(LowerFamily::Access);
     for (entry, edits) in [
         ("sampler_word_join", &mixed[..]),
         ("sampler_word_select", &texture[..]),
     ] {
-        let Some(bc) = variant(entry, edits) else {
-            return;
-        };
+        let bc = variant(entry, edits);
         let u = refusal(&bc, entry);
-        assert_eq!(u.feature, Feature::HandleAsPointer, "{entry}: {u}");
+        assert_eq!(u.feature, access, "{entry}: {u}");
     }
 }
 
@@ -374,15 +343,13 @@ fn a_handle_word_of_another_class_is_refused() {
 /// sampler phi of a constant that is no sampler is refused.
 #[test]
 fn a_handle_phi_of_a_constant_that_is_no_handle_of_its_class_is_refused() {
-    let Some(bc) = variant(
+    let bc = variant(
         "sampler_pointer_join",
         &[(
             "[ @__air_sampler_state, %entry ]",
             "[ getelementptr (i8, ptr addrspace(2) @__air_sampler_state, i64 8), %entry ]",
         )],
-    ) else {
-        return;
-    };
+    );
     let u = refusal(&bc, "sampler_pointer_join");
     assert_eq!(u.feature, Feature::HandleAsPointer, "{u}");
 }
@@ -390,12 +357,10 @@ fn a_handle_phi_of_a_constant_that_is_no_handle_of_its_class_is_refused() {
 /// A handle phi of a null constant takes in the null handle, its one candidate.
 #[test]
 fn a_handle_phi_of_null_is_the_null_handle() {
-    let Some(bc) = variant(
+    let bc = variant(
         "sampler_pointer_join",
         &[("[ @__air_sampler_state, %entry ]", "[ null, %entry ]")],
-    ) else {
-        return;
-    };
+    );
     let p = profile("moltenvk-m3").expect("profile");
     let a = compile(&bc, "sampler_pointer_join", &p).unwrap_or_else(|e| panic!("{e}"));
     link_and_validate(&a, &p).unwrap_or_else(|e| panic!("L3: {e}"));

@@ -9,9 +9,9 @@ use crate::spirv::ids::{TypeId, Value};
 use crate::spirv::ir::{
     natural_layout, AtomicOp, BinOp, ConstBits, Constant, Contraction, ConvOp, DerivOp, Dim,
     ExecMode, ExecModel, GlslOp, GroupArith, ImageOperandKind as K, ImageOperands, ImageQuery,
-    ImageType, ImageUsage, Inst, IoDir, LayoutRule, MemAccess, MemberLayout, MemoryOrder,
-    ModelNeed, QuadDirection, Scope, Semantics, ShuffleOp, StorageClass, StructLayout, TexelMemory,
-    Type, UnOp,
+    ImageType, ImageUsage, Inst, IoDir, LayoutRule, MemAccess, MemoryOrder, ModelNeed,
+    QuadDirection, Scope, Semantics, ShuffleOp, StorageClass, StructLayout, TexelMemory, Type,
+    UnOp,
 };
 
 use crate::spv::{ImageFormat, Op};
@@ -694,7 +694,7 @@ fn def_of(f: &FunctionBuilder<'_>, v: Value) -> Inst {
 }
 
 /// A device place is the access chain to member 0 of a one-member `Block { T }` at offset 0,
-/// reached by converting the address; the block takes the pointee's rule, at most std430.
+/// reached by converting the address; the block takes the pointee's rule.
 #[test]
 fn device_places_are_block_members_at_offset_zero() {
     in_fn(|f, t| {
@@ -704,11 +704,7 @@ fn device_places_are_block_members_at_offset_zero() {
                 rule,
                 block: true,
                 non_writable: false,
-                members: [MemberLayout {
-                    offset: 0,
-                    matrix_stride: None,
-                }]
-                .into(),
+                offsets: [0].into(),
             };
             mty(
                 f,
@@ -1789,7 +1785,7 @@ fn implicit_sample(f: &mut FunctionBuilder<'_>, t: Tys) {
 }
 
 #[test]
-fn implicit_derivatives_need_fragment_or_a_derivative_group() {
+fn implicit_derivatives_need_fragment() {
     let local = vec![ExecMode::LocalSize { x: 2, y: 2, z: 1 }];
     let deriv = |f: &mut FunctionBuilder<'_>, t: Tys| {
         let x = f.undef(t.f32_).expect("undef");
@@ -1804,9 +1800,6 @@ fn implicit_derivatives_need_fragment_or_a_derivative_group() {
         Err(BuildError::Entry(EntryRule::InstructionForModel(Op::DPdx)))
     );
     entry_with(ExecModel::Fragment, vec![], deriv).expect("fragment derivative");
-    let mut linear = local.clone();
-    linear.push(ExecMode::DerivativeGroupLinear);
-    entry_with(ExecModel::GLCompute, linear, deriv).expect("compute derivative group");
     let interlock = |f: &mut FunctionBuilder<'_>, _: Tys| {
         f.begin_interlock().expect("begin");
         f.end_interlock().expect("end");
@@ -1854,7 +1847,7 @@ fn tangled_and_model_needs_are_classified() {
                 .expect("instruction")
         };
         assert!(find(d).is_tangled());
-        assert_eq!(find(d).model_need(), Some(ModelNeed::ImplicitDerivatives));
+        assert_eq!(find(d).model_need(), Some(ModelNeed::Fragment));
         assert!(find(e).is_tangled());
         assert_eq!(find(e).model_need(), None);
         assert!(!find(a).is_tangled());
@@ -1945,12 +1938,6 @@ fn glsl_instructions_check_their_contracts() {
         );
         let r = f.glsl(GlslOp::Length, &[v3]).expect("length");
         assert_eq!(ty(f, r), t.f32_);
-        let r = f.glsl(GlslOp::Cross, &[v3, v3]).expect("cross");
-        assert_eq!(ty(f, r), t.vec3);
-        assert_eq!(
-            f.glsl(GlslOp::Cross, &[v2, v2]),
-            ext_err(GlslOp::Cross, OperandRule::Category(0))
-        );
         assert_eq!(
             f.glsl(GlslOp::FindUMsb, &[u16v]),
             ext_err(GlslOp::FindUMsb, OperandRule::Width(0))
@@ -1976,20 +1963,6 @@ fn glsl_instructions_check_their_contracts() {
             },
         );
         assert_eq!(ty(f, r), want);
-        let r = f.glsl(GlslOp::Refract, &[v3, v3, x]).expect("refract");
-        assert_eq!(ty(f, r), t.vec3);
-        let m32 = mty(
-            f,
-            Type::Matrix {
-                col: t.vec3,
-                cols: 2,
-            },
-        );
-        let m = p(f, m32);
-        assert_eq!(
-            f.glsl(GlslOp::Determinant, &[m]),
-            ext_err(GlslOp::Determinant, OperandRule::Category(0))
-        );
         let priv_ptr = mty(
             f,
             Type::Pointer {
@@ -2053,16 +2026,9 @@ fn undef_takes_data_types() {
 
 mod folding {
     use super::*;
+    use crate::pipeline::testing::buffer_slot;
     use crate::spirv::interp::{run, Buffer, Config, Resources};
     use crate::spirv::ir::TypedModule;
-
-    fn slot(index: u32) -> ResourceSlot {
-        ResourceSlot {
-            stage: Stage::Kernel,
-            kind: ResourceKind::Buffer,
-            index,
-        }
-    }
 
     /// A `u32` storage buffer at `slot(index)`.
     fn buffer(b: &mut ModuleBuilder, index: u32) -> crate::spirv::ids::GlobalId {
@@ -2080,7 +2046,7 @@ mod folding {
                 layout: Some(layout),
             })
             .expect("block");
-        b.resource(slot(index), StorageClass::StorageBuffer, block)
+        b.resource(buffer_slot(index), StorageClass::StorageBuffer, block)
             .expect("resource")
     }
 
@@ -2219,12 +2185,12 @@ mod folding {
         let res = Resources {
             buffers: vec![
                 Buffer {
-                    slot: Some(slot(0)),
+                    slot: Some(buffer_slot(0)),
                     address: None,
                     bytes: vec![0; 4 * words as usize],
                 },
                 Buffer {
-                    slot: Some(slot(1)),
+                    slot: Some(buffer_slot(1)),
                     address: None,
                     bytes: input.iter().flat_map(|w| w.to_le_bytes()).collect(),
                 },
@@ -2459,6 +2425,91 @@ mod folding {
                     })
                     .collect();
                 assert_eq!(got, expected, "{op:?} over {lanes} lanes, pairs {pairs:x?}");
+            }
+        }
+    }
+
+    /// The extended product of two 64-bit constants is two constants, the exact product's low and high
+    /// words, a scalar's and each lane's of a vector: nothing of it is left for the device to compute.
+    #[test]
+    fn a_product_of_64_bit_constants_is_two_constants() {
+        let pairs = [
+            (u64::MAX, u64::MAX),
+            (i64::MIN as u64, 7),
+            (0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210),
+            (u64::MAX, 1),
+        ];
+        for signed in [false, true] {
+            let op = match signed {
+                true => BinOp::SMulExtended,
+                false => BinOp::UMulExtended,
+            };
+            for lanes in [1u8, 2] {
+                let m = kernel(&|fb, _, _| {
+                    let elem = fb.module().ty(Type::Int { width: 64, signed });
+                    let elem = elem.expect("int");
+                    let constant = |fb: &mut FunctionBuilder<'_>, bits: [u64; 2]| {
+                        let of = bits.map(|b| {
+                            let bits = ConstBits(b);
+                            let c = Constant::Scalar { ty: elem, bits };
+                            fb.module().constant(c).expect("scalar")
+                        });
+                        let c = match lanes {
+                            1 => of[0],
+                            _ => {
+                                let ty = fb.module().ty(Type::Vector { elem, len: 2 });
+                                let (ty, parts) = (ty.expect("vector"), of.into());
+                                let c = Constant::Composite { ty, parts };
+                                fb.module().constant(c).expect("vector")
+                            }
+                        };
+                        fb.module().const_value(c).expect("value")
+                    };
+                    let mut words = Vec::new();
+                    for two in pairs.chunks(2) {
+                        let a = constant(fb, [two[0].0, two[1].0]);
+                        let b = constant(fb, [two[0].1, two[1].1]);
+                        let r = fb.binary(op, a, b).expect("product");
+                        for lane in 0..u32::from(lanes) {
+                            for half in 0..2 {
+                                let w = fb.composite_extract(r, &[half]).expect("half");
+                                let w = match lanes {
+                                    1 => w,
+                                    _ => fb.composite_extract(w, &[lane]).expect("lane"),
+                                };
+                                let u64_ = uint(fb, 64);
+                                let w = match signed {
+                                    true => fb.convert(ConvOp::Bitcast, w, u64_).expect("bits"),
+                                    false => w,
+                                };
+                                let u32_ = uint(fb, 32);
+                                words.push(fb.convert(ConvOp::UConvert, w, u32_).expect("low"));
+                                let k = kw(fb, 64, 32);
+                                let w = fb.binary(BinOp::ShiftRightLogical, w, k).expect("shift");
+                                words.push(fb.convert(ConvOp::UConvert, w, u32_).expect("high"));
+                            }
+                        }
+                    }
+                    words
+                });
+                let computed = |i: &Inst| {
+                    let product = [BinOp::UMulExtended, BinOp::SMulExtended];
+                    matches!(i, Inst::Binary { op, .. } if product.contains(op))
+                };
+                let left = m.blocks.iter().flat_map(|b| &b.insts);
+                assert!(!left.into_iter().any(|n| computed(&n.inst)), "{op:?}");
+                let want: Vec<u32> = (pairs.iter().enumerate())
+                    .filter(|(k, _)| lanes == 2 || k % 2 == 0)
+                    .flat_map(|(_, &(x, y))| {
+                        let p = match signed {
+                            true => (i128::from(x as i64) * i128::from(y as i64)) as u128,
+                            false => u128::from(x) * u128::from(y),
+                        };
+                        [0, 32, 64, 96].map(|at| (p >> at) as u32)
+                    })
+                    .collect();
+                let got = run_kernel(&m, 1, want.len() as u32, &[0]);
+                assert_eq!(got, want, "{op:?} over {lanes} lanes");
             }
         }
     }

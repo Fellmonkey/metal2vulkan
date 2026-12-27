@@ -28,15 +28,12 @@
 use crate::allowance::{Allowance, Justification, Loosening};
 use crate::case::{Abort, Case, Failure, Handle, Input, MetalSource, Side};
 use crate::degradation::Degradation;
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
 use crate::render::{
     ColorState, PassColor, RenderPass, RenderPipelineSpec, RenderStep, TargetSpec,
 };
-use crate::replay::NOTICES_SITE;
-use crate::transcript::{
-    Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
-};
+use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::{ColorWriteMask, PixelFormat};
 
 /// The owned fixture whose vertex function is Metal's fullscreen triangle at the depth a vertex
@@ -68,6 +65,14 @@ struct Subject {
     /// The notice a draw in a pass that loads this format announces where the device's store is
     /// not Metal's.
     notice: Degradation,
+}
+
+impl Subject {
+    /// The element of the target a device that keeps the host's codes holds.
+    fn kept(&self) -> Value {
+        let size = self.element.size() as usize;
+        (self.element.read(&self.code[..size])).expect("the element of a written code")
+    }
 }
 
 /// The six signed normalized formats Metal's tile store rewrites, each with its channel's minimum
@@ -154,22 +159,6 @@ pub fn all() -> Vec<SnormTileStore> {
         .collect()
 }
 
-/// The degrade notices a pass that loads one of these attachments and draws may announce, each of
-/// which a case of this family loosens by.
-///
-/// It is a list and not a device query, because a case never branches on the device: a case asks by
-/// running and reads what came back. The list holds exactly the kinds measured on the two venues of
-/// this round, MoltenVK 1.4.2 on this M3 Max and lavapipe in the local container. A third venue
-/// that announces a kind not here fails the case until its kind is added, which is the model
-/// working: an announced difference nobody named is not an announced difference.
-const PASS_NOTICES: &[Degradation] = &[
-    // The device's own load and store keeps a signed normalized minimum code where Metal's store
-    // raises it.
-    Degradation::SnormMinimumKept,
-    // The same for an `RGB9E5Float` word Metal's store normalizes.
-    Degradation::SharedExponentKept,
-];
-
 /// The bytes of a `SIDE` by `SIDE` target of `texel` bytes a texel whose every channel holds
 /// `code`.
 fn filled(texel: u32, code: &[u8]) -> Vec<u8> {
@@ -180,24 +169,14 @@ fn filled(texel: u32, code: &[u8]) -> Vec<u8> {
 /// names the row and the channel inside it rather than a byte offset.
 fn target_layout(texel: u32, element: Element) -> ByteLayout {
     let row_pitch = texel * SIDE;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [SIDE, SIDE, 1],
-        },
+    ByteLayout::image(
+        Aspect::Color,
+        [SIDE, SIDE],
         element,
-        row_offset: 0,
-        row_elements: row_pitch / element.size(),
+        row_pitch / element.size(),
         row_pitch,
-        rows: SIDE,
-        image_pitch: row_pitch * SIDE,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+        Gaps::Compared,
+    )
 }
 
 impl SnormTileStore {
@@ -291,67 +270,41 @@ impl Case for SnormTileStore {
     }
 
     fn allowances(&self) -> Vec<Allowance> {
-        // The drawn texels are loosened by the one kind that explains a differing texel: the
-        // notice the fast default announces where the device's store is not Metal's. The notices
-        // site is loosened by every kind a pass of this family may announce, because which one
-        // fires is the device's and the policy's answer rather than the case's. Nothing else is
-        // loosened: the pass's calls, its status, its command-buffer error and the codes a pass of
-        // no draw left are exact.
-        let mut allowances = vec![Allowance::new(
-            "case/drawn/texels",
-            Loosening::Unchecked,
-            Justification::notice(self.subject.notice),
-        )];
-        for kind in PASS_NOTICES {
-            allowances.push(Allowance::new(
-                format!("case/{NOTICES_SITE}/*"),
-                Loosening::Unchecked,
-                Justification::notice(*kind),
-            ));
-        }
-        allowances
+        // Each drawn element may be the code the host wrote, kept, and no other in place of
+        // Metal's, by the notice its format's store announces. Nothing else is loosened but the
+        // notices site: the pass's calls, its status, its command-buffer error and the codes a
+        // pass of no draw left are exact.
+        vec![
+            Allowance::new(
+                "case/drawn/texels",
+                Loosening::AnyOf(vec![self.subject.kept()]),
+                Justification::notice(self.subject.notice),
+            ),
+            crate::replay::notice_allowance(self.subject.notice.code()),
+        ]
     }
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.fixture();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{}{extension}", fixture.name),
-                    entry: format!("{VERTEX}+{FRAGMENT}"),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&[&format!("{VERTEX}+{FRAGMENT}")])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = self.fixture();
         let colors = self.color_state();
         let target = TargetSpec::plain(self.subject.format, [SIDE, SIDE]).shared();
-        Ok(vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             Input::bytes("render-pipeline", &self.pipeline_spec(&colors).words()),
             Input::bytes("target", &target.words()),
             Input::bytes("texels", &filled(self.subject.texel, self.subject.code)),
             Input::bytes("buffer:0", &DEPTH.to_le_bytes()),
-        ])
+        ]);
+        Ok(inputs)
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = self.fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = crate::case::made(sites, "library", side.library(&loaded.source()))?;
+        let library = self.fixture().library(side, sites, "library")?;
         let colors = self.color_state();
         let state = crate::case::made(
             sites,
@@ -404,7 +357,8 @@ mod tests {
     //! Apple's store moved or the table was never Metal's, and the test says which format.
 
     use super::*;
-    use crate::recording::Recording;
+    use crate::recording::only_outcome;
+    use crate::replay::NOTICES_SITE;
     use crate::transcript::Transcript;
 
     /// The code Metal's store leaves in place of a signed normalized minimum: the code above it.
@@ -412,19 +366,6 @@ mod tests {
         let mut raised = code.to_vec();
         raised[0] += 1;
         raised
-    }
-
-    /// The one outcome of `name`'s recorded Metal answer. A case of this family is settled, so its
-    /// runs folded into one.
-    fn only_outcome(name: &str) -> Transcript {
-        let recording: Recording = crate::recording::read(name)
-            .unwrap_or_else(|why| panic!("{name}: no recording ({why})"));
-        let answer = recording
-            .answers
-            .first()
-            .unwrap_or_else(|| panic!("{name}: no answer"));
-        assert_eq!(answer.outcomes.len(), 1, "{name}: more than one outcome");
-        answer.outcomes[0].transcript.clone()
     }
 
     /// The bytes the site at `path` of `transcript` holds.
@@ -483,7 +424,7 @@ mod tests {
     }
 
     /// Every case of the family states its inputs and its pipeline, and loosens **only** the
-    /// drawing pass's texels and its notices site, each by a degrade notice it names.
+    /// drawing pass's texels, by the notice of its format's store, and its notices site.
     ///
     /// This is the family's whole tolerance story in one assertion: the pass's calls, its status,
     /// its command-buffer error and the codes a pass of no draw left are exact or they are a bug.
@@ -499,23 +440,11 @@ mod tests {
             );
             assert_eq!(case.metal_source(), MetalSource::Run);
             case.shaders().unwrap();
-            for allowance in case.allowances() {
-                assert!(
-                    allowance.path == "case/drawn/texels"
-                        || allowance.path == format!("case/{NOTICES_SITE}/*"),
-                    "{}: an allowance outside the drawn texels and the notices: {}",
-                    case.name(),
-                    allowance.path
-                );
-                match &allowance.justified_by {
-                    Justification::Degradation(code) => assert!(
-                        PASS_NOTICES.iter().any(|kind| kind.code() == code),
-                        "{}: {code} is not a tile-store notice",
-                        case.name()
-                    ),
-                    other => panic!("{}: an unexpected tolerance: {other:?}", case.name()),
-                }
-            }
+            let paths: Vec<String> = (case.allowances().into_iter())
+                .map(|allowance| allowance.path)
+                .collect();
+            let notices = format!("case/{NOTICES_SITE}/*");
+            assert_eq!(paths, ["case/drawn/texels", &notices], "{}", case.name());
         }
     }
 }

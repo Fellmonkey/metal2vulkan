@@ -6,6 +6,10 @@
 //! `INSTRUCTIONS-NOT-MEASURED <device>: unoptimised build` and passes. The build is decided when
 //! the test compiles, by `debug_assertions`, which an optimised profile leaves off.
 //!
+//! Lavapipe's counts and bars are those of the profile `budgets` (`.cargo/config.toml`), release
+//! with this crate in one codegen unit: in the default units a small draw's count moved by 14 at a
+//! commit that changed no function of a draw.
+//!
 //! Having measured, a budget test prints `INSTRUCTIONS-MEASURED <test> <device>: optimised build`
 //! ([`measured`]). Where the device lacks what the test runs, by the runtime's own typed refusal, it
 //! prints `INSTRUCTIONS-NOT-OFFERED <test> <device>: <what>` ([`not_offered`]).
@@ -16,6 +20,9 @@
 //! through its rounds, measures in child processes ([`counts_in_children`]) and holds the least of
 //! their counts to its bar.
 
+use crate::tests::validation::test_name;
+use crate::Device;
+use ash::vk;
 use metal2vulkan_devtools::instructions::{InstructionCounter, NOT_MEASURED};
 
 /// The word that opens a budget test's line saying it measured, with the test and the device.
@@ -46,15 +53,45 @@ pub(crate) fn open(name: &str) -> Option<InstructionCounter> {
         .ok()
 }
 
-/// Prints the line saying budget test `test` measured on device `name` in an optimised build.
-pub(crate) fn measured(test: &str, name: &str) {
-    println!("{MEASURED} {test} {name}: optimised build");
+/// Prints the line saying the budget test this thread runs measured on device `name` in an
+/// optimised build.
+pub(crate) fn measured(name: &str) {
+    println!("{MEASURED} {} {name}: optimised build", test_name());
 }
 
-/// Prints the line saying device `name` lacks `what`, which budget test `test` runs, so there is
-/// nothing to count.
-pub(crate) fn not_offered(test: &str, name: &str, what: &str) {
-    println!("INSTRUCTIONS-NOT-OFFERED {test} {name}: {what}");
+/// Prints the line saying device `name` lacks `what`, which the budget test this thread runs needs,
+/// so there is nothing to count.
+pub(crate) fn not_offered(name: &str, what: &str) {
+    println!("INSTRUCTIONS-NOT-OFFERED {} {name}: {what}", test_name());
+}
+
+/// A bar for each driver measured, for a count most of which is the driver's own work: one bar for
+/// all would be the costliest driver's, under which the runtime's own work could grow to several
+/// times itself on the others unseen.
+#[derive(Clone, Copy)]
+pub(crate) struct DriverBars {
+    pub(crate) radv: u64,
+    pub(crate) anv: u64,
+    pub(crate) nvidia: u64,
+}
+
+impl DriverBars {
+    /// The bar of `device`'s driver; the highest of them on a driver with none of its own.
+    pub(crate) fn of(self, device: &Device) -> u64 {
+        let core = device.core();
+        let (_, instance) = core.instance.raw();
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: the physical device is the instance's, of Vulkan 1.3 or later, which defines the
+        // driver's properties; `driver` lives through the call.
+        unsafe { instance.get_physical_device_properties2(core.physical, &mut properties) };
+        match driver.driver_id {
+            vk::DriverId::MESA_RADV => self.radv,
+            vk::DriverId::INTEL_OPEN_SOURCE_MESA => self.anv,
+            vk::DriverId::NVIDIA_PROPRIETARY => self.nvidia,
+            _ => self.radv.max(self.anv).max(self.nvidia),
+        }
+    }
 }
 
 /// The processes a budget whose count moves from process to process measures in
@@ -67,7 +104,13 @@ const COUNT: &str = "CHILD-COUNT";
 
 /// Prints the line giving a child's `count` to [`counts_in_children`].
 pub(crate) fn report(count: u64) {
-    println!("{COUNT} {count}");
+    report_rows(&[count]);
+}
+
+/// Prints the line giving a child's `counts`, one of each row, to [`rows_in_children`].
+pub(crate) fn report_rows(counts: &[u64]) {
+    let words: Vec<String> = counts.iter().map(u64::to_string).collect();
+    println!("{COUNT} {}", words.join(" "));
 }
 
 /// The counts the ignored test `child` (its path in this test binary) reports ([`report`]), one
@@ -77,22 +120,47 @@ pub(crate) fn counts_in_children(
     child: &str,
     env: &[(&str, &str)],
 ) -> Result<[u64; CHILDREN], String> {
-    let binary = std::env::current_exe().map_err(|error| format!("the test binary: {error}"))?;
-    let mut counts = [0; CHILDREN];
-    for (at, count) in counts.iter_mut().enumerate() {
-        *count = child_count(&binary, child, env, at)?;
+    match rows_in_children(child, env)?[..] {
+        [counts] => Ok(counts),
+        ref rows => Err(format!("{child} reported {} counts, not one", rows.len())),
     }
-    Ok(counts)
 }
 
-/// The count child test `child` of `binary` reports in a process of its own, the `at`th of its
+/// [`counts_in_children`] of a child that reports a count for each of its rows ([`report_rows`]):
+/// each row's counts, one a process, as many rows in every process.
+pub(crate) fn rows_in_children(
+    child: &str,
+    env: &[(&str, &str)],
+) -> Result<Vec<[u64; CHILDREN]>, String> {
+    let binary = std::env::current_exe().map_err(|error| format!("the test binary: {error}"))?;
+    let mut rows = Vec::new();
+    for at in 0..CHILDREN {
+        let counts = child_counts(&binary, child, env, at)?;
+        if at == 0 {
+            rows.resize(counts.len(), [0; CHILDREN]);
+        }
+        if counts.len() != rows.len() {
+            return Err(format!(
+                "child {at} of {child} reported {} rows, the first {}",
+                counts.len(),
+                rows.len()
+            ));
+        }
+        for (row, count) in rows.iter_mut().zip(counts) {
+            row[at] = count;
+        }
+    }
+    Ok(rows)
+}
+
+/// The counts child test `child` of `binary` reports in a process of its own, the `at`th of its
 /// calling test's children, with `env` set beside the calling process's environment.
-fn child_count(
+fn child_counts(
     binary: &std::path::Path,
     child: &str,
     env: &[(&str, &str)],
     at: usize,
-) -> Result<u64, String> {
+) -> Result<Vec<u64>, String> {
     let output = std::process::Command::new(binary)
         .args([
             "--exact",
@@ -105,11 +173,11 @@ fn child_count(
         .output()
         .map_err(|error| format!("child {at} of {child}: {error}"))?;
     let text = String::from_utf8_lossy(&output.stdout);
-    let reported = (text.split(COUNT).nth(1))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|word| word.parse().ok());
+    let reported: Option<Vec<u64>> = (text.split(COUNT).nth(1))
+        .and_then(|rest| rest.lines().next())
+        .and_then(|line| (line.split_whitespace().map(|word| word.parse().ok())).collect());
     match reported {
-        Some(count) if output.status.success() => Ok(count),
+        Some(counts) if output.status.success() && !counts.is_empty() => Ok(counts),
         _ => Err(format!(
             "child {at} of {child} ({:?}) reported no count:\n{text}{}",
             output.status,

@@ -140,13 +140,6 @@ impl SparseHeapSpec {
         }
     }
 
-    /// The heap with `page` as its `sparsePageSize`.
-    #[must_use]
-    pub const fn in_page(mut self, page: SparsePageSize) -> Self {
-        self.page = page;
-        self
-    }
-
     /// The word the site's name carries.
     pub fn word(&self) -> String {
         format!("heap-{}-{}", self.size, page_word(Some(self.page)))
@@ -297,6 +290,22 @@ impl SparseTextureSpec {
         }
         out
     }
+}
+
+/// What is mapped of a one-level sparse texture before the work: an authored case's `mappings`, in
+/// texels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MappedTexels {
+    /// `size` texels at `origin` of slice `slice`: whole tiles, or tiles up to the level's edge.
+    Region {
+        level: u32,
+        slice: u32,
+        origin: [u32; 3],
+        size: [u32; 3],
+    },
+    /// Slice `slice`'s mip tail, which holds its one level whole.
+    MipTail { slice: u32 },
 }
 
 /// What a sparse texture answers of its tiles: the three getters Metal gives one.

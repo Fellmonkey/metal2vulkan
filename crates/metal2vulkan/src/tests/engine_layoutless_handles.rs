@@ -10,7 +10,7 @@
 //! constant-space arguments so:
 //! - where the twin compiles, the untyped entry compiles, passes L3, and lowers every access to the
 //!   same image instruction on the same set-1 arrays as the twin, in the same order (a sample, a
-//!   fetch, a read, a write, a size or level query, the barrier of a texture fence). Only how each
+//!   fetch, a read, a write, a size or level query). Only how each
 //!   handle's 8 bytes are read differs: through the buffer argument's own form, not the argument
 //!   buffer's address;
 //! - where the twin refuses (a device whose heap array lacks a storage read without a format), the
@@ -18,7 +18,7 @@
 //! - the resource facts of the two stage interfaces agree: texture writes, the resources reached
 //!   through no bound slot, the numbered samplers and the float images.
 //!
-//! `llvm-as` assembles the fixtures; without it the test skips visibly. No GPU is used.
+//! No GPU is used.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use crate::error::Error;
 use crate::library::FunctionArtifact;
 use crate::lower::select::LowerInputs;
 use crate::pipeline::testing::{
-    compile_with, engine_dir, link_and_validate, llvm_assemble, llvm_assemble_text, AssembleError,
+    compile_with, engine_dir, engine_fixture, link_and_validate, llvm_assemble_text,
 };
 use crate::spirv_binary::{parse_bytes, Operand};
 use crate::spv::{Decoration, Op};
@@ -39,17 +39,6 @@ const PAIRS: [(&str, &str); 2] = [
     ("ubh_sampled", "ubh_typed_sampled"),
     ("ubh_storage", "ubh_typed_storage"),
 ];
-
-fn assembled(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("{stem}: {e:?}"),
-    }
-}
 
 /// The image instructions of `words` in module order, each with the set-1 bindings its operands
 /// reach through loads, access chains, sampled images and image extractions: what an access
@@ -111,8 +100,7 @@ pub(super) fn image_accesses(words: &[u32]) -> Vec<(Op, BTreeSet<(u32, u32)>)> {
             | Op::ImageGather
             | Op::ImageQuerySizeLod
             | Op::ImageQuerySize
-            | Op::ImageQueryLevels
-            | Op::MemoryBarrier => {
+            | Op::ImageQueryLevels => {
                 let from = operands(i, &reached);
                 if let Some(id) = i.result_id {
                     reached.insert(id, from.clone());
@@ -169,12 +157,10 @@ fn runs() -> Vec<(String, DeviceProfile, LowerInputs)> {
 
 #[test]
 fn an_untyped_buffer_s_handles_lower_as_its_typed_twin_s() {
-    let (Some(untyped), Some(typed)) = (
-        assembled("ubh_untyped_buffer_handles"),
-        assembled("ubh_typed_handles"),
-    ) else {
-        return;
-    };
+    let (untyped, typed) = (
+        engine_fixture("ubh_untyped_buffer_handles"),
+        engine_fixture("ubh_typed_handles"),
+    );
     let mut compared = 0;
     let mut refused = 0;
     for (run, p, inputs) in runs() {
@@ -226,8 +212,9 @@ fn an_untyped_buffer_s_handles_lower_as_its_typed_twin_s() {
 /// every committed identity profile and form ([`runs`]):
 /// - the handle in a three-member pack beside the buffer's own pointer and a float, or in a pack
 ///   of one member: compiles, passes L3, and lowers every access as the direct load does;
-/// - the handle in one of two packs a helper returns from two branches (the buffer's handles at
-///   offsets 0 and 16): compiles, passes L3, and lowers every access as the direct load does;
+/// - the handle in one of two packs a helper returns from two branches or a `select` chooses (the
+///   buffer's handles at offsets 0 and 16): compiles, passes L3, and lowers every access as the
+///   direct load does;
 /// - `engine/ubh_returned_pack` (Metal's own form: the pack returned by value, its sampler loaded
 ///   through the packed pointer at offset 8): compiles and passes L3;
 /// - its typed twin, `engine/ubh_typed_returned_pack` (the same pack over an argument buffer whose
@@ -235,25 +222,16 @@ fn an_untyped_buffer_s_handles_lower_as_its_typed_twin_s() {
 ///   and passes L3.
 ///
 /// The kept refusals:
-/// - the handle read out of an aggregate loaded from the buffer, or out of a `select` of two
-///   packs: `Lowering(Arith)`, refused at the load (`PointerAggregateLoad`) or at the `select`
-///   (`PointerAggregateSelect`), which the arith family follows no member of
+/// - the handle read out of an aggregate loaded from the buffer: `Lowering(Arith)`, refused at the
+///   load (`PointerAggregateLoad`), which the arith family follows no member of
 ///   (`lower::arith::aggregate`);
 /// - the handle in one of two packs whose other texture is made from an integer, merged by a
 ///   `select` or by a helper's two returns: `Lowering(Access)`, `HandleUse`.
-///
-/// `llvm-as` assembles the modules; without it the test skips visibly.
 #[test]
 fn a_handle_a_helper_returns_in_an_aggregate_lowers_as_its_load() {
-    let Some(direct) = assembled("ubh_untyped_buffer_handles") else {
-        return;
-    };
-    let Some(metal) = assembled("ubh_returned_pack") else {
-        return;
-    };
-    let Some(typed) = assembled("ubh_typed_returned_pack") else {
-        return;
-    };
+    let direct = engine_fixture("ubh_untyped_buffer_handles");
+    let metal = engine_fixture("ubh_returned_pack");
+    let typed = engine_fixture("ubh_typed_returned_pack");
     let module = std::fs::read_to_string(engine_dir().join("ubh_untyped_buffer_handles.ll"))
         .expect("fixture");
     const PACK: &str = "{ ptr addrspace(1), { ptr addrspace(2) }, float }";
@@ -279,7 +257,6 @@ fn a_handle_a_helper_returns_in_an_aggregate_lowers_as_its_load() {
     let as_load = "lowers as the load";
     let compiled = "compiled";
     let arith_load = "refused Lowering(Arith) Some(Arith(PointerAggregateLoad))";
-    let arith_select = "refused Lowering(Arith) Some(Arith(PointerAggregateSelect))";
     let handle_use = "refused Lowering(Access) Some(Access(HandleUse))";
     let forms = [
         (
@@ -320,7 +297,7 @@ fn a_handle_a_helper_returns_in_an_aggregate_lowers_as_its_load() {
                 &pack_fn,
                 &format!("{word}{second}{packs}  %pp = select i1 %which, {PACK} %p1, {PACK} %p2\n  %7 = extractvalue {PACK} %pp, 0\n"),
             ),
-            arith_select,
+            as_load,
         ),
         (
             "a select of a pack and a pack holding an integer's texture",
@@ -340,15 +317,8 @@ fn a_handle_a_helper_returns_in_an_aggregate_lowers_as_its_load() {
         ),
     ];
     let mut bitcode = Vec::new();
-    for (name, text, _) in &forms {
-        match llvm_assemble_text(text) {
-            Ok(b) => bitcode.push(b),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(e) => panic!("{name}: {e:?}"),
-        }
+    for (_, text, _) in &forms {
+        bitcode.push(llvm_assemble_text(text));
     }
     let mut seen = Vec::new();
     let mut want = Vec::new();

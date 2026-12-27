@@ -40,6 +40,8 @@
 //! debug metadata, and unnamed globals or opaque structs ([`Unspellable`]).
 
 mod assemble;
+#[cfg(test)]
+mod companions;
 mod infer;
 mod terms;
 #[cfg(test)]
@@ -50,6 +52,7 @@ use std::fmt;
 
 use metal2vulkan_air::bitcode::{decode_with, DecodeOptions, Decoded, EnumAttrTable, PointeeTable};
 use metal2vulkan_air::budget::Meter;
+use metal2vulkan_air::error::ConstantRecord;
 use metal2vulkan_air::ir::{FuncId, Idx, Module, TypeId};
 
 pub use assemble::{metal_as, AssembleError};
@@ -73,6 +76,8 @@ pub enum Unspellable {
     /// An enum attribute kind with no spelling in the LLVM dialect `metal-as` parses (one newer
     /// than its LLVM, such as LLVM 23's `noipa`). Dropping it would hand Metal a different module.
     AttributeKind(u32),
+    /// A constant the IR keeps only the bitcode record of (`Const::Unmodeled`).
+    Constant(ConstantRecord),
 }
 
 /// Why a module could not be written.
@@ -162,11 +167,6 @@ impl Pointees {
         }
         slot.params[index] = pointee;
     }
-
-    /// Record the pointee of `func`'s return value.
-    pub fn set_ret(&mut self, func: FuncId, pointee: Option<TypeId>) {
-        self.slot(func).ret = pointee;
-    }
 }
 
 /// Decode `bitcode` for this writer: keeping the enum attributes the IR does not carry, which the
@@ -175,10 +175,7 @@ pub fn decode_as_written(
     bitcode: &[u8],
     m: &mut Meter,
 ) -> Result<Decoded, metal2vulkan::error::Error> {
-    let opts = DecodeOptions {
-        enum_attrs: true,
-        ..DecodeOptions::default()
-    };
+    let opts = DecodeOptions { enum_attrs: true };
     decode_with(bitcode, opts, m).map_err(metal2vulkan::error::Error::from)
 }
 

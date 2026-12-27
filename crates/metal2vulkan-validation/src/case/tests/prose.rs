@@ -1,12 +1,12 @@
-//! The committed prose cites no design record, work package or plan item.
+//! The committed prose cites no design record, work package or plan item, and the documents cite
+//! no commit.
 //!
 //! `AGENTS.md`: code, comments and docs cite no design-record entries, work-package codes or
 //! TODO section numbers, and the tree keeps no plan, status or journal. The authored cases'
 //! `rationale` and `no_effect`, and a refusal record's `detail`, are prose a reader meets, so
 //! the rule reaches them. None of the three is part of any identity, cache key or validity
-//! rule (`computed_case_id` hashes `AuthoredCase::semantic`, `computed_input_sha256` its own
-//! `Inputs`, and `index::refusal_staleness` reads a refusal's ABI, fingerprint, venue and
-//! identity), so this check is over wording alone.
+//! rule (`computed_case_id` hashes `AuthoredCase::semantic`, and `computed_input_sha256` its own
+//! `Inputs`), so this check is over wording alone.
 //!
 //! The walk reads `corpus/cases` and `corpus/observations` by name and never the corpus root.
 //! Do not widen it to the root as a tidy-up: `corpus/local/` is a private corpus that is not
@@ -51,7 +51,7 @@ const CODES: [&str; 18] = [
 
 /// Tokens shaped like a code that are content and must never trip the check: Apple devices and
 /// chips, an alpha-8 plane, a kernel's own bound, the C standard, a channel count, the
-/// validation ladder's rungs (which live in `src/c1.rs` and `src/c3.rs`), a SPIR-V image format
+/// validation ladder's rungs, a SPIR-V image format
 /// and Direct3D.
 const CONTENT: [&str; 13] = [
     "M3", "M4", "A8", "A14", "K4", "C99", "C4", "C1", "C3", "R32f", "D3D11", "D3D12", "D3D",
@@ -231,4 +231,75 @@ fn the_prose_check_reads_citations_apart_from_content() {
         "the check fired on content: {:?}",
         citations(content)
     );
+}
+
+/// Every document of the tree: the `*.md` under the workspace's root, but for what a build or a
+/// person keeps there (`target`, the private `corpus/local`, and any name that begins with a dot).
+fn documents() -> Vec<PathBuf> {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let (path, name) = (entry.path(), entry.file_name());
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || name == "target" || path.ends_with("corpus/local") {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                collect(&path, out);
+            } else if name.ends_with(".md") {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(&metal2vulkan_devtools::workspace_dir(), &mut out);
+    out.sort();
+    out
+}
+
+/// The runs of 40 hexadecimal digits or more in `text`, whatever stands beside them: a commit's
+/// name, or a longer digest. A document says what is true now; a commit's name belongs in a
+/// commit's message.
+fn commit_names(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_ascii_hexdigit())
+        .filter(|run| run.len() >= 40)
+        .collect()
+}
+
+#[test]
+fn no_document_names_a_commit() {
+    let documents = documents();
+    let holds = |name: &str| documents.iter().any(|path| path.ends_with(name));
+    for name in ["AGENTS.md", "docs/API.md", "metal2vulkan-runtime/README.md"] {
+        assert!(holds(name), "{name} is not among the documents read");
+    }
+    let mut found = Vec::new();
+    for path in &documents {
+        let text = fs::read_to_string(path).expect("a document");
+        for (line, text) in text.lines().enumerate() {
+            for name in commit_names(text) {
+                found.push(format!("{}:{}: {name}", path.display(), line + 1));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "a document says what is true now and names no commit:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn a_commit_s_name_is_found_beside_other_letters() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for text in [
+        sha.to_owned(),
+        format!("on each. {sha}RGB10_420_2P`'s bound"),
+        format!("x_{sha}."),
+        format!("sha256 {sha}{sha}"),
+    ] {
+        assert_eq!(commit_names(&text).len(), 1, "{text}");
+    }
+    for text in [&sha[1..], "0x3f800000 0x3f800000", "feedbeef cafe", ""] {
+        assert!(commit_names(text).is_empty(), "{text}");
+    }
 }

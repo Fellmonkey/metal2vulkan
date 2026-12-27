@@ -79,10 +79,9 @@ pub(super) struct SetFacts {
     pub(super) statics: Result<Statics, StaticRefusal>,
     /// Every root is a blob-form constant global, and there is one (`blob::is_blob`).
     pub(super) blob: bool,
-    /// Some root is a blob-form constant global.
-    pub(super) any_blob: bool,
-    /// The static slots of a wide pointer of the set, every one with a window; `None` when a
-    /// root is neither null, dynamic, nor such a slot (`dynamic::plan_entry`).
+    /// The static slots of a wide pointer of the set; `None` when a root is neither null,
+    /// dynamic, a blob-form constant global, nor such a slot
+    /// (`dynamic::plan_entry`).
     pub(super) wide_slots: Option<Box<[usize]>>,
     /// Whether `wide_slots` were added to the dynamic plan's slots.
     pub(super) merged: bool,
@@ -289,12 +288,14 @@ fn read(e: &Entry, mp: &MemoryPlan, roots: &[Root], m: &mut Meter) -> Result<Set
                 _ => statics = Some(StaticRefusal::NotLowered),
             }
         }
-        // A wide pointer's static slots: each with a window.
+        // A wide pointer's static slots, those of a buffer it is only compared with among them.
         if let Some(slots) = wide.as_mut() {
             match r {
                 Root::Null | Root::Dynamic => {}
+                // The pipeline's data, reached by its address (`dynamic::Tables`).
+                Root::Global(_) if blob_global => {}
                 Root::Param(_) | Root::BufferElement { .. } => {
-                    match slot.filter(|s| mp.slots.get(*s).is_some_and(|p| p.window.is_some())) {
+                    match slot.filter(|s| mp.slots.get(*s).is_some()) {
                         Some(s) => slots.push(s),
                         None => wide = None,
                     }
@@ -338,7 +339,6 @@ fn read(e: &Entry, mp: &MemoryPlan, roots: &[Root], m: &mut Meter) -> Result<Set
             Some(refusal) => Err(refusal),
         },
         blob: !roots.is_empty() && blob_globals == roots.len(),
-        any_blob: blob_globals > 0,
         wide_slots: wide.map(Vec::into_boxed_slice),
         merged: false,
         table,

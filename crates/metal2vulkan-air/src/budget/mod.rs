@@ -10,7 +10,7 @@
 //!   weight [`Meter::weighted`] gives the work it runs, fixed per kind of work.
 //! - [`Meter::charge`] (or [`Meter::reserve`]) **before** reserving any input-scaled container, so
 //!   the ledger is deterministic and refusal happens before allocation.
-//! - [`Meter::cap`] / [`Meter::bound`] for structural counts.
+//! - [`Meter::cap`] for structural counts.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,35 +18,32 @@ use std::time::{Duration, Instant};
 
 use crate::error::{BudgetExceeded, Error, InternalError, InternalKind, Limit};
 
-/// Instructions after inlining. Frozen by the spike: 1.55x the 1,353,686-instruction corpus
-/// maximum.
+/// Instructions after inlining: 1.55x the 1,353,686 of the corpus's largest entry.
 pub const INLINED_INSTRUCTIONS: u64 = 1 << 21;
 /// Irreducible nesting depth.
 pub const IRREDUCIBLE_DEPTH: u64 = 8;
-/// Emitted SPIR-V words (64 MiB of output). Provisional: 8 words per instruction at
-/// [`INLINED_INSTRUCTIONS`], twice the 3.9 words per instruction of the largest analyzed entry's
-/// stub estimate, so no entry the inline cap admits is refused on size alone; phase 6 re-sets it to
-/// 2x the old translator's maximum output.
+/// Emitted SPIR-V words (64 MiB of output). 8 words per instruction at [`INLINED_INSTRUCTIONS`],
+/// twice the 3.9 words per instruction estimated for the corpus's largest entry, so no entry the
+/// inline cap admits is refused on size alone.
 pub const SPIRV_WORDS: u64 = 1 << 24;
 /// Deterministic work units per attempt. A unit is the weight its kind of work is given
 /// ([`Meter::weighted`]): `metal2vulkan`'s lowering stages weigh theirs from their release cost,
 /// so that the cap is about 16 s of lowering on the slowest CPU measured, under the 20 s ceiling;
 /// a tick outside them counts a whole unit.
 pub const WORK_UNITS: u64 = 1 << 27;
-/// Ledger bytes per attempt: 450 MiB, under the 500 MiB attempt budget. Frozen by the spike at 1.9x
-/// the corpus peak; since the ledger charges grown capacity and the SPIR-V builder the corpus peak
-/// is 331 MB (the largest row with every function constant zero), 1.43x under the cap.
+/// Ledger bytes per attempt: 450 MiB, under the 500 MiB attempt budget. The corpus's peak is 331 MB
+/// (its largest row with every function constant zero), and the cap 1.43 times that.
 pub const LEDGER_BYTES: u64 = 450 * 1024 * 1024;
-/// Bitcode types per module. Provisional.
+/// Bitcode types per module.
 pub const TYPE_COUNT: u64 = 1 << 20;
-/// Metadata nodes per module. Provisional.
+/// Metadata nodes per module.
 pub const METADATA_NODES: u64 = 1 << 24;
-/// Bitstream block nesting depth. Provisional.
+/// Bitstream block nesting depth.
 pub const BITSTREAM_NESTING: u64 = 64;
-/// Decoded instructions per module. Provisional.
+/// Decoded instructions per module.
 pub const INSTRUCTION_COUNT: u64 = 1 << 24;
-/// Nesting depth of ABI struct layouts. Provisional: the decoder and every consumer that walks a
-/// layout recurse at most this deep.
+/// Nesting depth of ABI struct layouts: the decoder and every consumer that walks a layout recurse
+/// at most this deep.
 pub const LAYOUT_NESTING: u64 = 64;
 /// Nesting depth of the structured constructs P8 emits. The builder nests constructs by closure
 /// scope, so emission recurses once per level; at this cap the recursion fits a 2 MiB thread stack
@@ -73,33 +70,23 @@ pub(crate) const CLOCK_POLLS: u32 = 64;
 /// counts much work reads it at once.
 pub(crate) const CLOCK_UNITS: u64 = 1 << 16;
 
-/// The structurizer output-block cap `4(n+e)+1024` for `n` blocks and `e` edges.
-pub fn output_blocks_cap(blocks: u64, edges: u64) -> u64 {
-    blocks
-        .saturating_add(edges)
-        .saturating_mul(4)
-        .saturating_add(1024)
-}
-
 impl Limit {
-    /// The fixed cap of this limit, or `None` when it is relative to the input (`OutputBlocks`:
-    /// `4(n+e)+1024` structurizer output blocks for an input of `n` blocks and `e` edges).
-    pub const fn fixed_cap(self) -> Option<u64> {
+    /// The cap of this limit, the same for every input.
+    pub const fn fixed_cap(self) -> u64 {
         match self {
-            Limit::InlinedInstructions => Some(INLINED_INSTRUCTIONS),
-            Limit::OutputBlocks => None,
-            Limit::IrreducibleDepth => Some(IRREDUCIBLE_DEPTH),
-            Limit::SpirvWords => Some(SPIRV_WORDS),
-            Limit::WorkUnits => Some(WORK_UNITS),
-            Limit::LedgerBytes => Some(LEDGER_BYTES),
-            Limit::TypeCount => Some(TYPE_COUNT),
-            Limit::MetadataNodes => Some(METADATA_NODES),
-            Limit::BitstreamNesting => Some(BITSTREAM_NESTING),
-            Limit::InstructionCount => Some(INSTRUCTION_COUNT),
-            Limit::LayoutNesting => Some(LAYOUT_NESTING),
-            Limit::ConstructNesting => Some(CONSTRUCT_NESTING),
-            Limit::PrivateArenaBytes => Some(PRIVATE_ARENA_BYTES),
-            Limit::CallStackBytes => Some(CALL_STACK_BYTES),
+            Limit::InlinedInstructions => INLINED_INSTRUCTIONS,
+            Limit::IrreducibleDepth => IRREDUCIBLE_DEPTH,
+            Limit::SpirvWords => SPIRV_WORDS,
+            Limit::WorkUnits => WORK_UNITS,
+            Limit::LedgerBytes => LEDGER_BYTES,
+            Limit::TypeCount => TYPE_COUNT,
+            Limit::MetadataNodes => METADATA_NODES,
+            Limit::BitstreamNesting => BITSTREAM_NESTING,
+            Limit::InstructionCount => INSTRUCTION_COUNT,
+            Limit::LayoutNesting => LAYOUT_NESTING,
+            Limit::ConstructNesting => CONSTRUCT_NESTING,
+            Limit::PrivateArenaBytes => PRIVATE_ARENA_BYTES,
+            Limit::CallStackBytes => CALL_STACK_BYTES,
         }
     }
 }
@@ -330,6 +317,15 @@ impl Meter {
         Ok(())
     }
 
+    /// Charge `n` elements of `T`, and count their bytes in `held`, which the caller releases when
+    /// it returns.
+    pub fn hold<T>(&mut self, held: &mut usize, n: usize) -> Result<(), Error> {
+        let bytes = n.saturating_mul(std::mem::size_of::<T>());
+        self.charge(bytes)?;
+        *held = held.saturating_add(bytes);
+        Ok(())
+    }
+
     /// Return `bytes` to the ledger when the container that was charged for them is dropped.
     pub fn release(&mut self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
@@ -408,25 +404,12 @@ impl Meter {
     }
 
     /// Check a structural count against the fixed cap of `limit`.
-    ///
-    /// `limit` must have a fixed cap ([`Limit::fixed_cap`]); a relative limit such as
-    /// `OutputBlocks` goes through [`Meter::bound`].
     pub fn cap(&self, limit: Limit, value: u64) -> Result<(), Error> {
         let max = match limit {
             Limit::WorkUnits => self.work_cap,
             Limit::LedgerBytes => self.byte_cap,
-            _ => limit.fixed_cap().ok_or_else(|| {
-                Error::Internal(InternalError::new(
-                    InternalKind::Invariant,
-                    format!("{limit:?} has no fixed cap; use Meter::bound"),
-                ))
-            })?,
+            _ => limit.fixed_cap(),
         };
-        self.bound(limit, value, max)
-    }
-
-    /// Check `value <= max` for a limit whose cap the caller computed from the input.
-    pub fn bound(&self, limit: Limit, value: u64, max: u64) -> Result<(), Error> {
         if value > max {
             Err(Error::LimitExceeded(limit))
         } else {
@@ -497,4 +480,4 @@ impl Meter {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

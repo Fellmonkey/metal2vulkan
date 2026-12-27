@@ -3,8 +3,8 @@
 //! count; clearing releases every object, and frees a list grown past the bound, and the set of
 //! blocks a recording writes too. The address hasher spreads integer keys over a set's buckets.
 
-use crate::kept::{Handle, Kept, KEPT_BOUND};
-use std::sync::Arc;
+use crate::kept::{empty, Handle, Kept, KeptBy, Noting, KEPT_BOUND};
+use std::sync::{Arc, Barrier};
 
 /// A handle of an object and of its device, as the runtime's buffers, textures and sampler
 /// states are.
@@ -88,6 +88,101 @@ fn a_recording_keeps_an_object_once_and_its_borrows_change_no_count() {
     assert_eq!(Arc::strong_count(&a.inner), 2);
 }
 
+/// An object of a kind that notes the list keeping it.
+struct Noted(KeptBy);
+
+impl Noting for Noted {
+    fn kept_by(&self) -> Option<&KeptBy> {
+        Some(&self.0)
+    }
+}
+
+/// An object that notes the list that keeps it is kept once by each of two lists that hold it in
+/// turn, whichever it notes, and again by each after its clear, a list freed at its clear for
+/// growing past the bound among them.
+#[test]
+fn an_object_that_notes_its_list_is_kept_once_by_each() {
+    let object = Arc::new(Noted(KeptBy::default()));
+    let mut lists = [Kept::default(), Kept::default()];
+    for recording in 0..3 {
+        for kept in &mut lists {
+            assert!(kept.hold(&object), "recording {recording}: the first use");
+        }
+        for kept in &mut lists {
+            assert!(!kept.hold(&object), "recording {recording}: a later use");
+        }
+        assert_eq!(Arc::strong_count(&object), 3, "one reference a list");
+        let [first, _] = &mut lists;
+        if recording == 1 {
+            for _ in 0..KEPT_BOUND {
+                assert!(first.hold(&Arc::new(Noted(KeptBy::default()))), "another");
+            }
+        }
+        lists.iter_mut().for_each(Kept::clear);
+        assert_eq!(Arc::strong_count(&object), 1, "none after the clear");
+    }
+}
+
+/// An object two lists keep recording after recording is kept once by each recording of each, where
+/// the numbers a list took for its recordings end and it takes more too: a recording never finds
+/// the number of one before it noted.
+#[test]
+fn a_list_keeps_an_object_again_past_the_end_of_its_numbers() {
+    let object = Arc::new(Noted(KeptBy::default()));
+    let mut lists = [Kept::default(), Kept::default()];
+    for round in 0..3 {
+        // One list alone takes more numbers in round 1, both in round 2.
+        for kept in lists.iter_mut().take(round) {
+            kept.last_number();
+        }
+        for recording in 0..3 {
+            for kept in &mut lists {
+                assert!(kept.hold(&object), "{round}, {recording}: the first use");
+                assert!(!kept.hold(&object), "{round}, {recording}: a later use");
+                assert_eq!(kept.iter().count(), 1);
+            }
+            assert_eq!(Arc::strong_count(&object), 3, "one reference a list");
+            lists.iter_mut().for_each(Kept::clear);
+            assert_eq!(Arc::strong_count(&object), 1, "none after the clear");
+        }
+    }
+}
+
+/// Four threads, each with a list of its own, hold the same objects at the same moment, so that each
+/// writes the notes the others read: every recording of every list keeps each object once, whoever
+/// noted it last, and no clear of another list's takes its reference.
+#[test]
+fn lists_of_several_threads_keep_the_same_objects_once_each() {
+    const THREADS: usize = 4;
+    let objects: Vec<_> = (0..3).map(|_| Arc::new(Noted(KeptBy::default()))).collect();
+    let start = Barrier::new(THREADS);
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let (objects, start) = (&objects, &start);
+            scope.spawn(move || {
+                let mut kept = Kept::default();
+                start.wait();
+                for recording in 0..20_000 {
+                    // Each thread in an order of its own, so that they meet at other objects.
+                    for at in 0..objects.len() {
+                        let object = &objects[(at + thread) % objects.len()];
+                        assert!(kept.hold(object), "{thread}, {recording}: the first use");
+                    }
+                    for object in objects {
+                        assert!(!kept.hold(object), "{thread}, {recording}: a later use");
+                        assert!(Arc::strong_count(object) >= 2, "{thread}: a reference held");
+                    }
+                    assert_eq!(kept.len(), objects.len());
+                    kept.clear();
+                }
+            });
+        }
+    });
+    for object in &objects {
+        assert_eq!(Arc::strong_count(object), 1, "none after the last clear");
+    }
+}
+
 /// A recording of the bound's objects keeps its list's room for the next; one of a single object
 /// more grows it past the bound, and its clear frees it, releasing every object, so the next
 /// recording starts with no room.
@@ -116,8 +211,23 @@ fn a_list_grown_past_the_bound_is_freed_at_its_clear() {
             .all(|probe| Arc::strong_count(&probe.inner) == 1),
         "the freed list released every object"
     );
-    assert!(kept.hold(&probes[0]), "the next recording keeps an object");
-    assert!(kept.capacity() < KEPT_BOUND, "from no room");
+    for probe in &probes {
+        assert!(kept.hold(probe), "the next recording keeps each object");
+        assert!(!kept.hold(probe), "once");
+    }
+}
+
+/// A record's plain list (`crate::command::Gpu`) emptied keeps its room up to its bound, for the next
+/// command buffer, and gives it back past the bound.
+#[test]
+fn a_record_s_list_keeps_its_room_within_its_bound_alone() {
+    let mut list = Vec::with_capacity(4);
+    list.extend([1u32, 2, 3, 4]);
+    empty(&mut list, 4);
+    assert_eq!((list.len(), list.capacity()), (0, 4), "within the bound");
+    list.extend([1, 2, 3, 4, 5]);
+    empty(&mut list, 4);
+    assert_eq!((list.len(), list.capacity()), (0, 0), "grown past it");
 }
 
 /// The set of blocks a recording writes (`ByKind::wrote_blocks`) holds each block once however
@@ -126,28 +236,56 @@ fn a_list_grown_past_the_bound_is_freed_at_its_clear() {
 #[test]
 fn the_written_blocks_set_grown_past_the_bound_is_freed_at_its_clear() {
     use crate::kept::ByKind;
-    use crate::memory::BlockId;
     let bound = u64::try_from(KEPT_BOUND).expect("a small bound");
     let mut kept = ByKind::default();
     for _ in 0..3 {
         for id in 1..=bound {
-            kept.wrote_blocks.insert(BlockId(id));
+            kept.wrote_blocks.insert(id);
         }
     }
     assert_eq!(kept.wrote_blocks.len(), KEPT_BOUND, "each block once");
     let room = kept.wrote_blocks.capacity();
     kept.clear();
-    assert!(kept.wrote_blocks.is_empty(), "cleared");
+    assert_eq!(kept.wrote_blocks.len(), 0, "cleared");
     assert_eq!(
         kept.wrote_blocks.capacity(),
         room,
         "room kept within the bound"
     );
     for id in 1..=bound + 1 {
-        kept.wrote_blocks.insert(BlockId(id));
+        kept.wrote_blocks.insert(id);
     }
     kept.clear();
     assert_eq!(kept.wrote_blocks.capacity(), 0, "freed past the bound");
+}
+
+/// A set of numbers (`kept::Numbers`) answers each insert as the standard library's set does, over
+/// numbers that all pick one place of the least table, as a run of an allocator's addresses and as
+/// blocks' numbers, through its growth and past a clear and past a clear that frees it: a number it
+/// held before is new again, as an object made where a freed one was is.
+#[test]
+fn a_set_of_numbers_answers_as_the_standard_library_s() {
+    use crate::kept::Numbers;
+    use std::collections::HashSet;
+    // Multiples of 2^60 share the low 28 bits of the product's upper half, which are 0.
+    let one_place = (1..16u64).map(|n| n << 60);
+    let addresses = (0..300u64).map(|n| 0x7f3a_1c00_0010 + n * 240);
+    let numbers: Vec<u64> = one_place.chain(addresses).chain(1..300).collect();
+    let mut set = Numbers::default();
+    for (round, freed) in [(0, false), (1, false), (2, true), (3, false)] {
+        let mut model = HashSet::new();
+        assert!(!set.contains(numbers[0]), "round {round}: none held");
+        for &number in numbers.iter().chain(numbers.iter().rev()) {
+            assert_eq!(set.contains(number), model.contains(&number), "{number:#x}");
+            assert_eq!(set.insert(number), model.insert(number), "{number:#x}");
+            assert_eq!(set.len(), model.len());
+        }
+        assert!(set.capacity() >= set.len(), "at most half its places taken");
+        match freed {
+            true => set = Numbers::default(),
+            false => set.clear(),
+        }
+    }
 }
 
 /// The address hasher (`kept::AddressHasher`) spreads integer keys over a set's buckets, which

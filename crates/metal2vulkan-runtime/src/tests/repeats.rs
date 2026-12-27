@@ -13,24 +13,23 @@
 //! words. In an unoptimised build each kept state is also checked where it is used, against the
 //! walk or the fill it stands for, in every test that dispatches or draws.
 //!
-//! `llvm-as` assembles two of the kernels; without it the test skips visibly.
+//! `llvm-as` assembles two of the kernels.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::hazard::Access;
     use crate::pipeline::{Field, FieldValue, Place};
-    use crate::tests::command::on_device::{each_device, finished, Arena};
+    use crate::tests::command::on_device::{each_device, ran, Arena};
     use crate::tests::compute::on_device::{interface, slots_kernel, sources};
     use crate::tests::copy_over::on_device::copied;
     use crate::tests::kernels;
-    use crate::tests::labels::Label;
     use crate::{
         Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType,
         FunctionDescriptor, HeapRange, IndexClass, Library, MemoryClass, PixelFormat, Region,
         Resource, ResourceUsage, SamplerDescriptor, SamplerState, StageSource, Texture,
         TextureDescriptor, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// The calls of a sequence.
     const CALLS: usize = 400;
@@ -63,7 +62,7 @@ mod on_device {
 
     /// The third kernel: the words of slot 0 stepped, under an interface whose push holds, past the
     /// region and the slot's address, what the encoder changes with no other fact of a dispatch:
-    /// samplers, a slot's stride and the stage-in region, and a texture.
+    /// samplers, a slot's stride and the stage-in region's address, and a texture.
     fn stepped(device: &Device) -> ComputePipelineState {
         let field = |at, value| Field {
             place: Place::Push(at),
@@ -76,15 +75,15 @@ mod on_device {
             field(48, FieldValue::SamplerId(1)),
             field(56, FieldValue::TextureId(0)),
             field(64, FieldValue::StageInRegion),
-            field(96, FieldValue::StageInStride(0)),
+            field(72, FieldValue::StageInStride(0)),
         ];
-        let interface = interface(vec![(0, Access::ReadWrite)], fields, 100);
+        let interface = interface(vec![(0, Access::ReadWrite)], fields, 76);
         ComputePipelineState::for_test(device, &kernels::STEP, interface).expect("the step kernel")
     }
 
     /// What a sequence did: the dispatches' barriers by source, the copies over buffers and the
-    /// push bytes of each dispatch of the third kernel, and the bytes each buffer holds at its
-    /// end.
+    /// push bytes of each dispatch of the third kernel, its stage-in region's address in the ring as
+    /// how many of them came before it, and the bytes each buffer holds at its end.
     #[derive(Debug, PartialEq)]
     struct Did {
         barriers: [u64; 9],
@@ -123,6 +122,7 @@ mod on_device {
             .expect("an encoder");
         ok(encoder.set_compute_pipeline_state(&objects.states[0]));
         let (mut kept, mut state, mut pushed) = (0, 0, Vec::new());
+        let mut regions: Vec<[u8; 8]> = Vec::new();
         // The buffer and offset each slot was last given a stride with.
         let mut strided = [(None, 0); 4];
         for _ in 0..CALLS {
@@ -199,15 +199,22 @@ mod on_device {
                         _ => ok(encoder.dispatch_threadgroups([1, 1, 1], [16, 1, 1])),
                     }
                     if state == 2 {
-                        pushed.push(encoder.pushed().to_vec());
+                        let mut push = encoder.pushed().to_vec();
+                        let region: [u8; 8] = push[64..72].try_into().expect("an address");
+                        let nth = (regions.iter().position(|&seen| seen == region)).unwrap_or_else(
+                            || {
+                                regions.push(region);
+                                regions.len() - 1
+                            },
+                        );
+                        push[64..72].copy_from_slice(&(nth as u64).to_le_bytes());
+                        pushed.push(push);
                     }
                 }
             }
         }
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}, seed {seed}");
+        ran(&format!("{name}, seed {seed}"), &command_buffer);
         let after = device.counters().metrics();
         let words = (objects.buffers.iter())
             .map(|buffer| {
@@ -233,18 +240,10 @@ mod on_device {
     fn every_device_dispatches_alike_with_what_the_last_dispatch_left_and_without() {
         let mut libraries = Vec::new();
         for (textures, buffers) in [(2, 4), (0, 2)] {
-            match llvm_assemble_text(&slots_kernel(textures, buffers)) {
-                Ok(bitcode) => {
-                    libraries.push(Library::from_air(&bitcode).expect("the library"));
-                }
-                Err(AssembleError::Missing(why)) => {
-                    eprintln!("SKIPPED: {why}");
-                    return;
-                }
-                Err(error) => panic!("{textures} textures and {buffers} buffers: {error:?}"),
-            }
+            let bitcode = llvm_assemble_text(&slots_kernel(textures, buffers));
+            libraries.push(Library::from_air(&bitcode).expect("the library"));
         }
-        each_device(Label::ComputeRepeats, |name, _, device| {
+        each_device(|name, _, device| {
             let state = |library: &Library| {
                 let function = library.function("slots").expect("the kernel");
                 let descriptor = ComputePipelineDescriptor::new(StageSource::Function(

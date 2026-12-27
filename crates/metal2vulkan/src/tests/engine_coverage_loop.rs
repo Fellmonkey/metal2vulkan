@@ -15,31 +15,26 @@
 //!   (`FindILsb`), its color the last pass's (`PrecisionNote::LoopedSampleOutputs`). Its interface
 //!   says so (`CoverageLoop::Looped`); compiled on its own it says `Unlooped`, and link asks for
 //!   `multisampled` (`NeedsInput(Multisampled)`) at four samples.
-//! - `coverage_outputs`' memory writers return a color, one also a sample mask, without a sample
-//!   index: they run as the device runs them, with no loop, recording `DeviceFragmentRuns`.
 //! - `rt6_mark_sample` runs per sample without reading the coverage: no loop.
-//! - A memory writer that reads no coverage and blends its color in the function, over its own read
-//!   of the attachment, runs per sample, and records `DeviceFragmentRuns` as it does where Vulkan
-//!   blends the color.
 //! - `coverage_loop`'s memory writers read `[[sample_id]]` and loop at four samples wherever the
 //!   device makes them; each of
-//!   its functions holding one thing the loop does not fit (early fragment tests, a discard, a
-//!   derivative, a simdgroup operation, a color attachment read) is refused by that thing; its
+//!   its functions holding one thing the loop does not fit (early fragment tests, a simdgroup
+//!   operation, a color attachment read) is refused by that thing; its
 //!   sample-qualified varying is interpolated at its samples (`InterpolateAtSample`, no `Sample`
 //!   decoration), or refused as needing the interpolation functions where withheld.
 //!
+//! - `coverage_passes`' functions discard or look across their quad, and loop: a discard is a store
+//!   of the loop's predicate and never ends the invocation, the stage writes `SampleMask`, and an
+//!   operation over the quad makes the loop's passes every sample's of the pipeline.
+//!
 //! - `coverage_natural`'s functions read no `[[position]]` beside a sample index or varying: each
 //!   that reads one loops, and each that reads neither runs as the device runs it.
-//! - The looping functions' sample-qualified varyings are read at every sample a pipeline of the
-//!   device may have, by constant, before the loop, where the whole quad runs, on every profile.
 //!
-//! Every pipeline that compiles passes L3 (`spirv-val` and requirements within the profile).
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly. No GPU is used.
-
-use std::path::Path;
+//! Every pipeline that compiles passes L3 (`spirv-val` and requirements within the profile). No GPU
+//! is used.
 
 use crate::budget::Budget;
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::error::{Error, Feature, Needs, RuntimeInput, Unsupported};
 use crate::library::Library;
 use crate::metal::PixelFormat;
@@ -49,7 +44,7 @@ use crate::pipeline::descriptor::{
 };
 use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::stage_io::{CoverageLoop, CoverageLoopRefusal};
-use crate::pipeline::testing::{engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{description, engine_dir, llvm_assemble, spirv_insts};
 use crate::pipeline::RenderPipeline;
 use crate::spirv::testing::check_words_valid;
 
@@ -62,9 +57,23 @@ const MASK_IN: &str = "sample_rate_mask_in";
 /// what each is refused for.
 const COV_COVER: &str = "cov_cover";
 const COV_COVER_UV: &str = "cov_cover_uv";
-const COV_FITS: [&str; 2] = ["cov_loop_record", "cov_loop_union"];
+const COV_FITS: [&str; 4] = [
+    "cov_loop_record",
+    "cov_loop_union",
+    "cov_loop_discard",
+    "cov_loop_derivative",
+];
 const COV_VARYING: &str = "cov_loop_varying";
 const COV_FETCH: &str = "cov_loop_fetch";
+/// `coverage_passes`' fragment functions, each with whether it discards and whether it looks across
+/// its quad.
+const PASSES: [(&str, bool, bool); 5] = [
+    ("cvp_discard", true, false),
+    ("cvp_discard_masked", true, false),
+    ("cvp_derivative", false, true),
+    ("cvp_neighbor", false, true),
+    ("cvp_discard_derivative", true, true),
+];
 /// `coverage_natural`'s functions, each with the `coverage_loop` vertex function that feeds it and
 /// whether it loops: those that read a sample index or a sample-qualified varying.
 const NATURAL: [(&str, &str, bool); 4] = [
@@ -73,19 +82,20 @@ const NATURAL: [(&str, &str, bool); 4] = [
     ("nat_sample", COV_COVER, true),
     ("nat_varying", COV_COVER_UV, true),
 ];
-const COV_REFUSED: [(&str, CoverageLoopRefusal); 5] = [
+const COV_REFUSED: [(&str, CoverageLoopRefusal); 3] = [
     ("cov_loop_early", CoverageLoopRefusal::EarlyFragmentTests),
-    ("cov_loop_discard", CoverageLoopRefusal::Discard),
-    ("cov_loop_derivative", CoverageLoopRefusal::QuadOperations),
-    ("cov_loop_simdgroup", CoverageLoopRefusal::QuadOperations),
+    (
+        "cov_loop_simdgroup",
+        CoverageLoopRefusal::SimdgroupOperations,
+    ),
     (COV_FETCH, CoverageLoopRefusal::Attachments),
 ];
 
 /// SPIR-V opcodes, decorations, builtins, capabilities, and `GLSL.std.450` numbers read here.
-const OP_CAPABILITY: u32 = 17;
-const OP_EXT_INST: u32 = 12;
-const OP_DECORATE: u32 = 71;
-const OP_LOOP_MERGE: u32 = 246;
+const OP_CAPABILITY: u32 = crate::spv::Op::Capability as u32;
+const OP_EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
+const OP_DECORATE: u32 = crate::spv::Op::Decorate as u32;
+const OP_LOOP_MERGE: u32 = crate::spv::Op::LoopMerge as u32;
 const DECORATION_SAMPLE: u32 = 17;
 const DECORATION_BUILTIN: u32 = 11;
 const BUILTIN_SAMPLE_ID: u32 = 18;
@@ -94,34 +104,19 @@ const BUILTIN_FRAG_COORD: u32 = 15;
 const CAPABILITY_SAMPLE_RATE_SHADING: u32 = 35;
 const FIND_ILSB: u32 = 73;
 const INTERPOLATE_AT_SAMPLE: u32 = 77;
-const OP_CONSTANT: u32 = 43;
+const OP_CONSTANT: u32 = crate::spv::Op::Constant as u32;
 
-fn library(name: &str) -> Option<Library> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(Library::from_air(&b).expect("library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}.ll: {why}"),
-    }
-}
-
-fn description(stem: &str) -> DeviceDescription {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    DeviceDescription::from_khronos_json(&text, None).expect("description")
+fn library(name: &str) -> Library {
+    Library::from_air(&llvm_assemble(&engine_dir().join(format!("{name}.ll")))).expect("library")
 }
 
 fn device(stem: &str) -> Device {
-    Device::from_queries(description(stem)).expect("device")
+    Device::from_queries(description(stem).expect("description")).expect("device")
 }
 
 /// Every committed profile's stem, sorted.
 fn stems() -> Vec<String> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     let mut out: Vec<String> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|e| e.expect("profile directory entry").path())
@@ -182,10 +177,9 @@ struct Shape {
 
 fn shape(words: &[u32]) -> Shape {
     let mut s = Shape::default();
-    let mut i = 5;
-    while let Some(&w) = words.get(i) {
-        let (len, op) = ((w >> 16) as usize, w & 0xFFFF);
-        let at = |k: usize| words.get(i + k).copied().unwrap_or(u32::MAX);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
+        let at = |k: usize| inst.get(k).copied().unwrap_or(u32::MAX);
         match op {
             OP_DECORATE if at(2) == DECORATION_BUILTIN => {
                 s.sample_id |= at(3) == BUILTIN_SAMPLE_ID;
@@ -201,10 +195,6 @@ fn shape(words: &[u32]) -> Shape {
             }
             _ => {}
         }
-        if len == 0 {
-            break;
-        }
-        i += len;
     }
     s
 }
@@ -214,12 +204,11 @@ fn shape(words: &[u32]) -> Shape {
 fn interpolated_samples(words: &[u32]) -> Vec<Option<u32>> {
     let mut constants = std::collections::BTreeMap::new();
     let mut reads = Vec::new();
-    let mut i = 5;
-    while let Some(&w) = words.get(i) {
-        let (len, op) = ((w >> 16) as usize, w & 0xFFFF);
-        let at = |k: usize| words.get(i + k).copied().unwrap_or(u32::MAX);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
+        let at = |k: usize| inst.get(k).copied().unwrap_or(u32::MAX);
         match op {
-            OP_CONSTANT if len == 4 => {
+            OP_CONSTANT if inst.len() == 4 => {
                 constants.insert(at(2), at(3));
             }
             OP_EXT_INST if at(4) == INTERPOLATE_AT_SAMPLE => {
@@ -227,10 +216,6 @@ fn interpolated_samples(words: &[u32]) -> Vec<Option<u32>> {
             }
             _ => {}
         }
-        if len == 0 {
-            break;
-        }
-        i += len;
     }
     reads
 }
@@ -247,9 +232,7 @@ fn noted(p: &RenderPipeline, note: PrecisionNote) -> bool {
 /// never as not representable. At one sample it compiles the same, recording nothing of its runs.
 #[test]
 fn a_coverage_reading_memory_writer_runs_as_the_device_runs_it() {
-    let Some(lib) = library("rt6_attachmentless") else {
-        return;
-    };
+    let lib = library("rt6_attachmentless");
     let mut plain = 0;
     for stem in stems() {
         let dev = device(&stem);
@@ -302,9 +285,7 @@ fn a_coverage_reading_memory_writer_runs_as_the_device_runs_it() {
 /// anywhere.
 #[test]
 fn a_multisampled_coverage_reader_announces_the_split() {
-    let Some(lib) = library("rt6_attachmentless") else {
-        return;
-    };
+    let lib = library("rt6_attachmentless");
     let note = PrecisionNote::ClippedCoverageSplit;
     let notes = |p: &RenderPipeline| -> Vec<PrecisionNote> {
         p.stages
@@ -339,9 +320,7 @@ fn a_multisampled_coverage_reader_announces_the_split() {
 /// `multisample_centroid_at_sample`), which reads the varying at its own sample.
 #[test]
 fn a_multisampled_centroid_reader_at_the_pixel_announces_the_split() {
-    let (Some(a21), Some(ms)) = (library("air_2_1_front_end"), library("multisample")) else {
-        return;
-    };
+    let (a21, ms) = (library("air_2_1_front_end"), library("multisample"));
     let note = PrecisionNote::ClippedCoverageSplit;
     let mut noted = 0;
     for stem in stems() {
@@ -388,11 +367,7 @@ fn a_multisampled_centroid_reader_at_the_pixel_announces_the_split() {
 /// looping function with a color output records `PrecisionNote::LoopedSampleOutputs`.
 #[test]
 fn the_interface_states_the_coverage_loop() {
-    let (Some(attachmentless), Some(sample_rate)) =
-        (library("rt6_attachmentless"), library("sample_rate"))
-    else {
-        return;
-    };
+    let (attachmentless, sample_rate) = (library("rt6_attachmentless"), library("sample_rate"));
     let dev = device("amd-780m-radv");
     let mut multisampled = LoweringInputs::new();
     multisampled.multisampled = true;
@@ -469,7 +444,7 @@ fn the_interface_states_the_coverage_loop() {
             Feature::PixelCoverageAtSampleRate
         ))
     );
-    let Error::Unsupported(u) = CoverageLoopRefusal::Discard.error() else {
+    let Error::Unsupported(u) = CoverageLoopRefusal::SimdgroupOperations.error() else {
         panic!("not a refusal");
     };
     assert_eq!(
@@ -513,9 +488,7 @@ fn l3(dev: &Device, p: &RenderPipeline, what: &str) {
 /// function by its reason.
 #[test]
 fn the_loop_refuses_each_function_it_does_not_fit_by_its_reason() {
-    let Some(lib) = library("coverage_loop") else {
-        return;
-    };
+    let lib = library("coverage_loop");
     let looped = Shape {
         sample_mask: true,
         loops: true,
@@ -602,11 +575,7 @@ fn the_loop_refuses_each_function_it_does_not_fit_by_its_reason() {
 /// interpolation functions among them), never for the loop.
 #[test]
 fn the_natural_functions_loop_where_they_read_a_sample() {
-    let (Some(natural_lib), Some(vertex_lib)) =
-        (library("coverage_natural"), library("coverage_loop"))
-    else {
-        return;
-    };
+    let (natural_lib, vertex_lib) = (library("coverage_natural"), library("coverage_loop"));
     let mut compiled = 0;
     for stem in stems() {
         let dev = device(&stem);
@@ -654,11 +623,7 @@ fn the_natural_functions_loop_where_they_read_a_sample() {
 /// `PrecisionNote::ExtrapolatedInterpolation`.
 #[test]
 fn a_looping_function_reads_its_sample_varying_at_every_sample_before_the_loop() {
-    let (Some(loop_lib), Some(natural_lib)) =
-        (library("coverage_loop"), library("coverage_natural"))
-    else {
-        return;
-    };
+    let (loop_lib, natural_lib) = (library("coverage_loop"), library("coverage_natural"));
     let mut before = 0;
     for stem in stems() {
         let dev = device(&stem);
@@ -701,17 +666,12 @@ fn a_looping_function_reads_its_sample_varying_at_every_sample_before_the_loop()
 /// the module writes one.
 fn sample_mask_decorations(words: &[u32]) -> usize {
     let mut n = 0;
-    let mut i = 5;
-    while let Some(&w) = words.get(i) {
-        let (len, op) = ((w >> 16) as usize, w & 0xFFFF);
-        let at = |k: usize| words.get(i + k).copied().unwrap_or(u32::MAX);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
+        let at = |k: usize| inst.get(k).copied().unwrap_or(u32::MAX);
         n += usize::from(
             op == OP_DECORATE && at(2) == DECORATION_BUILTIN && at(3) == BUILTIN_SAMPLE_MASK,
         );
-        if len == 0 {
-            break;
-        }
-        i += len;
     }
     n
 }
@@ -725,9 +685,7 @@ fn sample_mask_decorations(words: &[u32]) -> usize {
 /// `SampleMask` output beside the input.
 #[test]
 fn coverage_reading_color_writers_run_as_the_device_runs_them() {
-    let Some(lib) = library("coverage_outputs") else {
-        return;
-    };
+    let lib = library("coverage_outputs");
     let mut plain = 0;
     for stem in stems() {
         let dev = device(&stem);
@@ -807,13 +765,11 @@ fn a_memory_writer_whose_blend_the_function_computes_records_the_devices_runs() 
     use crate::metal::BlendFactor;
     use crate::pipeline::StageEntries;
     use crate::vk::{Format, FormatFeatureFlags2};
-    let Some(cover) = library("rt6_attachmentless") else {
-        return;
-    };
-    let air = metal2vulkan_devtools::llvm_assemble_text(RUNS_F4).expect("runs_f4");
+    let cover = library("rt6_attachmentless");
+    let air = metal2vulkan_devtools::llvm_assemble_text(RUNS_F4);
     let lib = Library::from_air(&air).expect("library");
     let device = |in_function: bool| {
-        let mut d = description("lavapipe");
+        let mut d = description("lavapipe").expect("description");
         d.features.remove(&VkFeature::AttachmentFeedbackLoopLayout);
         if in_function {
             d.features.remove(&VkFeature::DualSrcBlend);
@@ -838,7 +794,7 @@ fn a_memory_writer_whose_blend_the_function_computes_records_the_devices_runs() 
                 c.destination_rgb_blend_factor = factor;
                 d.color_attachments[0] = Some(c);
                 let mut variant = VariantKey::new();
-                variant.input_attachments = true;
+                variant.input_attachments = crate::pipeline::IN_PLACE_COLORS as u8;
                 let inputs = dev
                     .render_variant_key(&d, &variant, &budget, &StageEntries::new())
                     .expect("keys")
@@ -874,4 +830,233 @@ fn a_memory_writer_whose_blend_the_function_computes_records_the_devices_runs() 
             }
         }
     }
+}
+
+/// A fragment function that reads `[[sample_mask]]` and `[[sample_id]]`, so runs its body from a
+/// loop over its covered samples, and reads its `float4` interpolant in its first block by `read`
+/// (an interpolation call that defines `%v`).
+fn looping_interpolant(read: &str) -> String {
+    format!(
+        r#"target triple = "air64-apple-macosx14.0.0"
+
+define <4 x float> @looped(ptr addrspace(1) %color, i32 %mask, i32 %sample) {{
+{read}  %b = or i32 %mask, %sample
+  %m = uitofp i32 %b to float
+  %c = insertelement <4 x float> %v, float %m, i64 3
+  ret <4 x float> %c
+}}
+declare <4 x float> @air.interpolate_sample_perspective.v4f32(ptr addrspace(1), i32)
+declare <4 x float> @air.interpolate_offset_perspective.v4f32(ptr addrspace(1), <2 x float>)
+!air.fragment = !{{!0}}
+!air.language_version = !{{!6}}
+!0 = !{{ptr @looped, !1, !3}}
+!1 = !{{!2}}
+!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}}
+!3 = !{{!4, !5, !7}}
+!4 = !{{i32 0, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.interpolation_function", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}}
+!5 = !{{i32 1, !"air.sample_mask_in", !"air.arg_type_name", !"uint", !"air.arg_name", !"mask"}}
+!6 = !{{!"Metal", i32 4, i32 0, i32 0}}
+!7 = !{{i32 2, !"air.sample_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"sample"}}
+"#
+    )
+}
+
+/// A looping function's interpolant read at a sample, a run-time or a constant one, in its first
+/// block, which runs inside the loop, where the helper invocations of a partly covered quad have
+/// left: it is read at every sample a pipeline of the device may have, by constant, before the
+/// loop, as a sample-qualified varying is. One read at an offset, whose operand is the body's, has
+/// its plane read there: at the pixel's center, an offset of 0, and at no sample.
+///
+/// For a pass that places its samples (`LoweringInputs::placed_samples`) each of those reads is at
+/// the sample's pushed position through `InterpolateAtOffset` and none names a sample.
+#[test]
+fn a_looping_function_reads_its_interpolant_at_every_sample_before_the_loop() {
+    use crate::pipeline::testing::{compile_with, link_and_validate, llvm_assemble_text};
+    let at_sample = |i: &str| {
+        format!("  %v = call <4 x float> @air.interpolate_sample_perspective.v4f32(ptr addrspace(1) %color, i32 {i})\n")
+    };
+    let at_offset = "  %v = call <4 x float> @air.interpolate_offset_perspective.v4f32(ptr addrspace(1) %color, <2 x float> <float 2.500000e-01, float 2.500000e-01>)\n";
+    let mut inputs = LoweringInputs::new();
+    inputs.multisampled = true;
+    let mut placed = inputs.clone();
+    placed.placed_samples = true;
+    for (what, read, sampled) in [
+        ("run-time", at_sample("%sample"), true),
+        ("constant", at_sample("1"), true),
+        ("offset", at_offset.to_owned(), false),
+    ] {
+        let bc = llvm_assemble_text(&looping_interpolant(&read));
+        let mut checked = 0;
+        for (stem, p) in crate::spirv::testing::committed_profiles().expect("profiles") {
+            let what = format!("{what} on {stem}");
+            let a = match compile_with(&bc, "looped", &p, &inputs) {
+                Ok(a) => a,
+                Err(Error::Unsupported(_)) => continue,
+                Err(e) => panic!("{what}: {e}"),
+            };
+            let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(shape(&words).loops, "{what}: no loop");
+            let reads = interpolated_samples(&words);
+            let every: Vec<Option<u32>> = (0..reads.len() as u32).map(Some).collect();
+            assert_eq!(reads.len() >= 4, sampled, "{what}: {reads:?}");
+            let planes = super::engine_interpolate_flow::interpolations(&words, true);
+            assert_eq!(
+                planes,
+                (usize::from(!sampled), 0),
+                "{what}: the plane's read"
+            );
+            assert_eq!(reads, every, "{what}");
+            let a = match compile_with(&bc, "looped", &p, &placed) {
+                Ok(a) => a,
+                Err(Error::Unsupported(_)) => continue,
+                Err(e) => panic!("{what}, placed: {e}"),
+            };
+            let (_, words) =
+                link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}, placed: {e}"));
+            assert_eq!(interpolated_samples(&words), [], "{what}, placed");
+            let (first, later) = super::engine_interpolate_flow::interpolations(&words, true);
+            let wanted = if sampled { reads.len() } else { 1 };
+            assert_eq!(first + later, wanted, "{what}, placed: reads at an offset");
+            checked += 1;
+        }
+        assert!(checked >= 6, "{what}: {checked} profiles");
+    }
+}
+
+/// On every committed profile that makes them, `coverage_passes`' functions loop at four samples
+/// without sample shading: none ends its invocation, whichever kill the device has; the stage writes
+/// `SampleMask` exactly where a function discards; and the loop's count is the pipeline's sample
+/// count (a specialization constant) exactly where the function looks across its quad.
+#[test]
+fn a_pass_discards_its_sample_and_looks_across_its_quad() {
+    use crate::spv::Op;
+    let lib = library("coverage_passes");
+    let mut made = [0; PASSES.len()];
+    for stem in stems() {
+        let dev = device(&stem);
+        for (k, (fragment, discards, quad)) in PASSES.into_iter().enumerate() {
+            let what = format!("{fragment} on {stem}");
+            let mut d = RenderPipelineDescriptor::new(function(&lib, "cvp_vertex"));
+            d.fragment = Some(function(&lib, fragment));
+            d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::R32Uint));
+            d.raster_sample_count = 4;
+            let p = match dev.compile_render_pipeline(&d, &Budget::standard()) {
+                Ok(p) => p,
+                Err(Error::Unsupported(u)) => {
+                    assert_ne!(
+                        u.feature,
+                        Feature::PixelCoverageAtSampleRate,
+                        "{what}: {u:?}"
+                    );
+                    continue;
+                }
+                Err(e) => panic!("{what}: {e}"),
+            };
+            made[k] += 1;
+            let words = fragment_words(&p);
+            let s = shape(words);
+            assert!(
+                s.loops && !s.sample_rate_shading && !s.sample_id,
+                "{what}: {s:?}"
+            );
+            let count = |ops: &[Op]| {
+                (spirv_insts(words).iter())
+                    .filter(|i| ops.iter().any(|&op| i[0] & 0xFFFF == op as u32))
+                    .count()
+            };
+            let kills = [
+                Op::Kill,
+                Op::TerminateInvocation,
+                Op::DemoteToHelperInvocation,
+            ];
+            assert_eq!(count(&kills), 0, "{what}");
+            assert_eq!(count(&[Op::SpecConstant]) > 0, quad, "{what}");
+            let masks = sample_mask_decorations(words);
+            assert_eq!(masks, 1 + usize::from(discards), "{what}");
+            assert!(noted(&p, PrecisionNote::LoopedSampleOutputs), "{what}");
+            l3(&dev, &p, &what);
+        }
+    }
+    assert!(made.iter().all(|&n| n >= 6), "{made:?}");
+}
+
+/// `[[sample_mask, post_depth_coverage]]` on every committed profile: a pixel-rate function
+/// (`pdc_post_depth_coverage`'s `pdc_after`) and one that reads its sample's index too
+/// (`coverage_passes`' `cvp_post_depth`), which loops, declare the `PostDepthCoverage` mode where
+/// the device lists `VK_EXT_post_depth_coverage`, and are refused for that extension alone where it
+/// does not.
+#[test]
+fn the_coverage_after_the_depth_test_needs_its_extension() {
+    use crate::device::requirements::VkExtension;
+    use crate::error::Capability;
+    use crate::spv::{ExecutionMode, Op};
+    let without = Unsupported::needs(
+        Feature::PostDepthCoverage,
+        Capability::Extension(VkExtension::ExtPostDepthCoverage),
+    );
+    let mut made = [0; 2];
+    let mut refused = 0;
+    for stem in stems() {
+        let dev = device(&stem);
+        let listed = dev.profile().fields().fragment.post_depth_coverage;
+        for (k, (fixture, vertex, fragment, format)) in [
+            (
+                "pdc_post_depth_coverage",
+                "pdc_vertex",
+                "pdc_after",
+                PixelFormat::RGBA8Unorm,
+            ),
+            (
+                "coverage_passes",
+                "cvp_vertex",
+                "cvp_post_depth",
+                PixelFormat::R32Uint,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lib = library(fixture);
+            let what = format!("{fragment} on {stem}");
+            let mut d = RenderPipelineDescriptor::new(function(&lib, vertex));
+            d.fragment = Some(function(&lib, fragment));
+            d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
+            d.raster_sample_count = 4;
+            match dev.compile_render_pipeline(&d, &Budget::standard()) {
+                Ok(p) => {
+                    assert!(listed, "{what}");
+                    made[k] += 1;
+                    let words = fragment_words(&p);
+                    let modes: Vec<u32> = (spirv_insts(words).iter())
+                        .filter(|i| i[0] & 0xFFFF == Op::ExecutionMode as u32)
+                        .map(|i| i[2])
+                        .collect();
+                    for mode in [
+                        ExecutionMode::EarlyFragmentTests,
+                        ExecutionMode::PostDepthCoverage,
+                    ] {
+                        assert!(modes.contains(&(mode as u32)), "{what}: {modes:?}");
+                    }
+                    assert_eq!(shape(words).loops, k == 1, "{what}");
+                    l3(&dev, &p, &what);
+                }
+                Err(Error::Unsupported(u)) if !listed => {
+                    assert_eq!(
+                        (u.feature, u.needs),
+                        (without.feature.clone(), without.needs.clone()),
+                        "{what}"
+                    );
+                    refused += 1;
+                }
+                Err(Error::Unsupported(u)) => {
+                    assert_ne!(u.feature, Feature::PostDepthCoverage, "{what}: {u:?}");
+                }
+                Err(e) => panic!("{what}: {e}"),
+            }
+        }
+    }
+    assert!(
+        made.iter().all(|&n| n >= 6) && refused >= 1,
+        "{made:?} {refused}"
+    );
 }

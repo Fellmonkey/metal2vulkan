@@ -44,10 +44,10 @@ impl Sampled {
     }
 }
 
-/// Whether an encoder that samples `texture` may move its image from home first, as an encoder
-/// counts the textures bound to it: 1 or 0, the same at every call.
-pub(crate) fn moves(texture: Option<&Arc<TextureInner>>) -> u32 {
-    texture.map_or(0, |t| u32::from(t.read_elsewhere().is_some()))
+/// Whether an encoder that samples `texture` may move its image from home first. The same at
+/// every call.
+pub(crate) fn moves(texture: &Arc<TextureInner>) -> bool {
+    texture.read_elsewhere().is_some()
 }
 
 /// The images an encoder moved from home to sample them.
@@ -81,6 +81,11 @@ impl Away {
     /// The moves home of every image the encoder moved, which its end records.
     pub(crate) fn back(&self) -> impl Iterator<Item = vk::ImageMemoryBarrier2<'static>> + '_ {
         self.images.iter().map(Sampled::back)
+    }
+
+    /// Whether [`met`](Self::met) has a move to make.
+    pub(crate) fn meets(&self) -> bool {
+        self.images.iter().any(Sampled::linked)
     }
 
     /// The moves home of the images it moved whose bytes another placement's have met since,

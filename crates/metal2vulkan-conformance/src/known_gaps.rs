@@ -30,6 +30,12 @@
 //! same two-direction discipline, so they share one file and one mechanism: `AGENTS.md` forbids
 //! parallel string lists, and two ledgers would be exactly that.
 //!
+//! A third word is no verdict. **A case that ends the process** on a venue ([`Expects::Ends`]) is one
+//! the venue's driver does not survive: the whole run would end in it, and every case after it would
+//! read as nothing. Replay does not run the case there ([`ending`]) and counts it with the cases the
+//! venue lacks a feature for. Such a row names the version of the driver that ends, so the next
+//! version runs the case again, and the row goes or is written anew.
+//!
 //! # Per venue
 //!
 //! A row may name the venue it is expected on ([`KnownGap::venue`]), because a gap can be one
@@ -57,6 +63,21 @@
 //! other, and is held while the run answers any of them ([`KnownGap::answers`]): a third answer is
 //! still a new gap, and a site that no longer diverges still reads the row as fixed.
 //!
+//! # Bytes nothing wrote
+//!
+//! A driver that reads a site from bytes nothing wrote answers it with whatever stood there, so a row
+//! that lists its answer is stale at the next run. Such a row ends its answer in [`BYTES_NOTHING_WROTE`]
+//! in place of our value: it covers every value of ours beside the same value of Metal's. It is for a
+//! driver's fault and nothing else: [`parse`] takes it only of a divergence, on a named device, whose
+//! gap begins with [`DRIVERS_FAULT`]. A run whose bytes are the right ones reads the row as fixed.
+//!
+//! # A write a driver loses now and then
+//!
+//! One word names no gap of a site: `loses`, of a case, a device and the driver's version, for a driver
+//! that loses a colour write in some replays, never the same one ([`crate::lost_writes`] says which
+//! difference such a row takes, and what it cannot tell). Its site is `case/*`, and neither direction
+//! above holds it: a replay that loses nothing is the usual one.
+//!
 //! # Typed reasons
 //!
 //! Three reasons are the ledger's own vocabulary ([`Reason`]), stated at the head of a row's last
@@ -68,6 +89,17 @@
 //! that could answer it, and leaves it the day the runtime grows one. Every replay prints their
 //! counts ([`open_work`]): the rows not built yet are the cutover's remaining work, and the
 //! consumer's own are counted on a line of their own, outside it.
+//!
+//! # One row for the whole suite
+//!
+//! No object of the runtime keeps a label or a device, and its texture descriptor does not state three
+//! of Metal's properties, so every facts type of the suite would hold the same refusal at the same
+//! getter, in hundreds of rows a reader has to look past to see the next real one. A row of the consumer's own may therefore state it once: its case and its site are
+//! both [`EVERY_CASE`], and it covers every site of every case that answers exactly the row's error,
+//! which names the call. It is no wider than that. Any other answer at such a site is a new gap, the
+//! row takes no other reason and names every venue, and a row of one case that says the same again
+//! does not parse. It is held in the second direction by a run of the whole suite: one in which no
+//! site answers so reads the row as fixed.
 
 use crate::case::Venue;
 use crate::replay::Replayed;
@@ -84,28 +116,51 @@ pub const LEDGER_FILE: &str = "known-gaps-rt.tsv";
 /// The venue field of a row that applies to every venue.
 pub const EVERY_VENUE: &str = "*";
 
+/// The case field, and the site field, of a row of the consumer's own that states a refusal once for
+/// every object of the suite.
+pub const EVERY_CASE: &str = "*";
+
 /// What stands between the answers of a row that lists more than one ([`KnownGap::answers`]).
 pub const ANSWER_SEPARATOR: &str = " | ";
 
-/// The verdict a row expects at its site.
+/// What stands for our value in the answer of a row whose driver reads bytes nothing wrote.
+pub const BYTES_NOTHING_WROTE: &str = "ours the bytes nothing wrote";
+
+/// The head of the gap of a row that ends in [`BYTES_NOTHING_WROTE`].
+pub const DRIVERS_FAULT: &str = "The driver's fault:";
+
+/// The verdict a row expects at its site, or that its driver loses a colour write now and then.
 ///
-/// Only these two. A case with no Metal answer, a stale recording and a case the venue could not
-/// run are never written down: the first two must fail loudly rather than be expected, and the
-/// third is not a gap of ours at all.
+/// Two verdicts, a write a driver loses, and a driver that ends the process before there is a
+/// verdict. A case with no Metal answer, a stale recording and a case whose feature the venue lacks
+/// are never written down: the first two must fail loudly rather than be expected, and the third is
+/// not a gap of ours at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Expects {
     /// We returned a typed error where plain Metal answered the call.
     Refused,
     /// A field differs and nothing we announced justifies it.
     Divergent,
+    /// The venue's driver loses a colour write of the case now and then
+    /// ([`crate::lost_writes`]). The row's answer is the driver version it was written on.
+    Loses,
+    /// The venue's driver ends the process in the case, which replay does not run there
+    /// ([`ending`]). The row's answer is the driver's last words.
+    Ends,
 }
 
+/// The site field of a row that is of no site: of [`Expects::Loses`], whose loss shows at any, and of
+/// [`Expects::Ends`], whose case does not run.
+pub const ANY_SITE: &str = "case/*";
+
 impl Expects {
-    /// The word the ledger's third field holds, which is also the verdict's own word.
+    /// The word the ledger's third field holds, which is the verdict's own word where there is one.
     pub fn word(self) -> &'static str {
         match self {
             Expects::Refused => "refused",
             Expects::Divergent => "divergent",
+            Expects::Loses => "loses",
+            Expects::Ends => "ends",
         }
     }
 
@@ -114,6 +169,8 @@ impl Expects {
         match self {
             Expects::Refused => "refuses",
             Expects::Divergent => "diverges at",
+            Expects::Loses => "loses a write at",
+            Expects::Ends => "ends the process in",
         }
     }
 
@@ -122,6 +179,8 @@ impl Expects {
         match word {
             "refused" => Some(Expects::Refused),
             "divergent" => Some(Expects::Divergent),
+            "loses" => Some(Expects::Loses),
+            "ends" => Some(Expects::Ends),
             _ => None,
         }
     }
@@ -174,8 +233,25 @@ impl KnownGap {
     /// Whether the row, within a venue it covers, is the gap a run held: the same case, verdict
     /// and site, and one of its answers.
     fn covers(&self, (case, expects, site, answer): (&str, Expects, &str, &str)) -> bool {
-        (self.case.as_str(), self.expects, self.site.as_str()) == (case, expects, site)
-            && self.answers().any(|listed| listed == answer)
+        let here = match self.of_every_case() {
+            true => self.expects == expects,
+            false => {
+                (self.case.as_str(), self.expects, self.site.as_str()) == (case, expects, site)
+            }
+        };
+        here && self
+            .answers()
+            .any(|listed| match listed.strip_suffix(BYTES_NOTHING_WROTE) {
+                Some(metals) => answer
+                    .strip_prefix(metals)
+                    .is_some_and(|ours| ours.starts_with("ours ")),
+                None => listed == answer,
+            })
+    }
+
+    /// Whether the row states its refusal once for every case ([`EVERY_CASE`]).
+    pub fn of_every_case(&self) -> bool {
+        self.case == EVERY_CASE
     }
 
     /// Whether the row is expected on `venue`.
@@ -228,11 +304,10 @@ pub enum ConsumerObject {
     /// `MTLTexture`'s `cpuCacheMode`, `hazardTrackingMode` and `allowGPUOptimizedContents`: the
     /// runtime's `TextureDescriptor` states none of them.
     TextureDescriptorFields,
-    /// A pipeline state's reflection and the `MTLPipelineOption` bits a creation takes, each named:
-    /// the runtime builds no reflection and acts on no option, and its consumer builds reflection
-    /// from the library's AIR. A word with a bit Metal defines no option for is this object too:
-    /// Metal reflects under it as under `MTLPipelineOptionBindingInfo`.
-    PipelineReflection,
+    /// The `MTLPipelineOption` bits a creation takes, each named: the runtime takes no option. Its
+    /// consumer reads the word, and asks the pipeline's descriptor for its reflection where the
+    /// word asks for one.
+    PipelineOptions,
     /// `MTLTexture`'s `parentTexture`, `parentRelativeLevel`, `parentRelativeSlice` and
     /// `shareable`: the runtime's view keeps the texture whose image it reads and no getter, and
     /// its consumer keeps the texture it made a view of and what it shared. A view's own shape and
@@ -241,9 +316,19 @@ pub enum ConsumerObject {
     /// The `label` of an object or a descriptor: the runtime keeps no label on anything, and its
     /// consumer keeps the label it set.
     Label,
-    /// The `device` of a library or a function: the runtime's library and functions are the
-    /// translator's, which keep no device, and its consumer knows which device it made each on.
+    /// The `device` of a library, a function, a pipeline state, a visible function table, an argument
+    /// encoder or a rate map: the translator's objects keep no device, the runtime's answer none, and
+    /// its consumer knows which device it made each on.
     Device,
+    /// `MTLFunctionHandle`'s `name` and `device`: the runtime's handle is the word a table's entry
+    /// holds, and its consumer keeps the function it asked with.
+    FunctionHandle,
+    /// A `stage` argument the runtime's calls cannot name, the tile stage and more than one stage:
+    /// its consumer answers Metal's nil.
+    RenderStages,
+    /// `MTLSharedTextureHandle` and the texture opened from one: the consumer's handle names the
+    /// texture it shared.
+    SharedTextureHandle,
     /// `MTLBinaryArchive` and a pipeline descriptor's `binaryArchives`: the consumer keeps its
     /// archives in its own bundle, and the device's archive holds only each added function's
     /// lookup key, so nothing of an archive reaches the runtime.
@@ -262,15 +347,18 @@ pub enum ConsumerObject {
 
 impl ConsumerObject {
     /// Every object, in the order the count line names them.
-    pub const ALL: [ConsumerObject; 10] = [
+    pub const ALL: [ConsumerObject; 13] = [
         ConsumerObject::RenderPassDescriptor,
         ConsumerObject::Heap,
         ConsumerObject::DispatchType,
         ConsumerObject::TextureDescriptorFields,
-        ConsumerObject::PipelineReflection,
+        ConsumerObject::PipelineOptions,
         ConsumerObject::TextureViewParents,
         ConsumerObject::Label,
         ConsumerObject::Device,
+        ConsumerObject::FunctionHandle,
+        ConsumerObject::RenderStages,
+        ConsumerObject::SharedTextureHandle,
         ConsumerObject::BinaryArchive,
         ConsumerObject::ResourceGetters,
     ];
@@ -284,9 +372,8 @@ impl ConsumerObject {
             ConsumerObject::TextureDescriptorFields => {
                 "cpuCacheMode, hazardTrackingMode, allowGPUOptimizedContents"
             }
-            ConsumerObject::PipelineReflection => {
-                "MTLComputePipelineReflection, MTLRenderPipelineReflection, \
-                 MTLPipelineOptionFailOnBinaryArchiveMiss, MTLPipelineOptionArgumentInfo, \
+            ConsumerObject::PipelineOptions => {
+                "MTLPipelineOptionFailOnBinaryArchiveMiss, MTLPipelineOptionArgumentInfo, \
                  MTLPipelineOptionBufferTypeInfo, MTLPipelineOptionBindingInfo"
             }
             ConsumerObject::TextureViewParents => {
@@ -294,6 +381,9 @@ impl ConsumerObject {
             }
             ConsumerObject::Label => "label",
             ConsumerObject::Device => "device",
+            ConsumerObject::FunctionHandle => "MTLFunctionHandle",
+            ConsumerObject::RenderStages => "MTLRenderStages",
+            ConsumerObject::SharedTextureHandle => "MTLSharedTextureHandle",
             ConsumerObject::BinaryArchive => "MTLBinaryArchive, binaryArchives",
             ConsumerObject::ResourceGetters => {
                 "label, device, cpuCacheMode, hazardTrackingMode, resourceOptions, heap, \
@@ -441,9 +531,6 @@ pub enum Expectation {
 /// What a venue answers now at the site of a row it no longer holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Now {
-    /// The case read as lacking a device feature on the venue: it ran nothing there, so nothing of
-    /// the row can hold, and no row is written for a feature the venue lacks.
-    LacksFeature,
     /// The site holds no gap: our answer is Metal's there.
     Matches,
     /// The site holds another gap, which the run lists as unlisted beside this.
@@ -454,7 +541,6 @@ impl Now {
     /// The words a report states it in.
     pub fn words(self) -> &'static str {
         match self {
-            Now::LacksFeature => "now lacks the feature",
             Now::Matches => "now matches",
             Now::Differs => "now answers otherwise",
         }
@@ -556,6 +642,31 @@ impl Expectation {
     }
 }
 
+/// The lavapipe the ledger's `llvmpipe` rows hold on, as a venue's name spells its parts.
+pub struct LlvmpipePin {
+    /// `Mesa 26.2.4`.
+    pub mesa: String,
+    /// `LLVM 23.1.1`.
+    pub llvm: String,
+}
+
+/// The ledger's `# llvmpipe:` line, which `scripts/lavapipe-image` reads too.
+pub fn llvmpipe_pin() -> Result<LlvmpipePin, String> {
+    let line = (LEDGER.lines())
+        .find_map(|line| line.strip_prefix("# llvmpipe: "))
+        .ok_or_else(|| format!("{LEDGER_FILE} has no `# llvmpipe:` line"))?;
+    let part = |name: &str| {
+        (line.split(", "))
+            .find(|part| part.starts_with(name))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{LEDGER_FILE}'s `# llvmpipe:` line names no {name}"))
+    };
+    Ok(LlvmpipePin {
+        mesa: part("Mesa ")?,
+        llvm: part("LLVM ")?,
+    })
+}
+
 /// The committed ledger's rows: what a replay is held to.
 pub fn ledger() -> Result<Vec<KnownGap>, String> {
     parse(LEDGER)
@@ -577,21 +688,37 @@ pub fn parse(text: &str) -> Result<Vec<KnownGap>, String> {
             return Err(format!(
                 "known-gaps-rt.tsv line {at}: {} tab-separated fields, and a row has six: the \
                  case, the venue ({EVERY_VENUE} for every venue), the verdict it expects \
-                 (refused or divergent), the site, our answer there and the gap it waits on",
+                 (refused, divergent, loses or ends), the site, our answer there and the gap it \
+                 waits on",
                 fields.len()
             ));
         };
         let Some(expects) = Expects::of(expects.trim()) else {
             return Err(format!(
-                "known-gaps-rt.tsv line {at}: {case} expects {expects:?}, and a row expects either \
-                 refused — a call plain Metal answered and we did not — or divergent, a field that \
-                 differs with nothing announced to justify it"
+                "known-gaps-rt.tsv line {at}: {case} expects {expects:?}, and a row expects \
+                 refused, a call plain Metal answered and we did not; divergent, a field that \
+                 differs with nothing announced to justify it; loses, a driver that loses a \
+                 colour write now and then; or ends, a case the venue's driver ends the process in"
             ));
         };
+        let versioned = venue.contains(|c: char| c.is_ascii_digit());
+        if expects == Expects::Ends && (!versioned || site.trim() != ANY_SITE) {
+            return Err(format!(
+                "known-gaps-rt.tsv line {at}: {case} ends the process on {venue:?}. The row holds \
+                 the case off that venue, so it names the version of the driver that ends, and the \
+                 next one runs the case, and its site is {ANY_SITE}"
+            ));
+        }
         if venue.trim().is_empty() {
             return Err(format!(
                 "known-gaps-rt.tsv line {at}: {case} names no venue. A row that holds everywhere \
                  says so with {EVERY_VENUE}, because an empty field reads as a row nobody scoped"
+            ));
+        }
+        if expects == Expects::Loses && (venue.trim() == EVERY_VENUE || site.trim() != ANY_SITE) {
+            return Err(format!(
+                "known-gaps-rt.tsv line {at}: {case}: a row of a driver that loses writes names its \
+                 device and the site {ANY_SITE}"
             ));
         }
         if waiting_on.trim().is_empty() {
@@ -600,8 +727,36 @@ pub fn parse(text: &str) -> Result<Vec<KnownGap>, String> {
                  says what Metal does, what we do instead, and where the fix belongs"
             ));
         }
-        Reason::of(waiting_on.trim())
+        if answer.contains(BYTES_NOTHING_WROTE) {
+            let metals = answer.trim().strip_suffix(BYTES_NOTHING_WROTE);
+            let of_metals_value = metals.is_some_and(|metals| {
+                metals.contains("Metal ")
+                    && metals.ends_with(", ")
+                    && !metals.contains(BYTES_NOTHING_WROTE)
+            });
+            let of_a_driver = expects == Expects::Divergent
+                && venue.trim() != EVERY_VENUE
+                && waiting_on.trim().starts_with(DRIVERS_FAULT);
+            if !(of_metals_value && of_a_driver) {
+                return Err(format!(
+                    "known-gaps-rt.tsv line {at}: {case}: {BYTES_NOTHING_WROTE:?} stands for our \
+                     value behind Metal's, once and at the answer's end, in a divergent row of a \
+                     named device whose gap begins with {DRIVERS_FAULT:?}"
+                ));
+            }
+        }
+        let reason = Reason::of(waiting_on.trim())
             .map_err(|why| format!("known-gaps-rt.tsv line {at}: {case}: {why}"))?;
+        let every = [case.trim() == EVERY_CASE, site.trim() == EVERY_CASE];
+        let once = expects == Expects::Refused
+            && venue.trim() == EVERY_VENUE
+            && matches!(reason, Reason::TheConsumers { .. });
+        if every.contains(&true) && !(every == [true, true] && once) {
+            return Err(format!(
+                "known-gaps-rt.tsv line {at}: a row of every case ({EVERY_CASE}) is a refusal of the \
+                 consumer's own on every venue, and its site is {EVERY_CASE} too"
+            ));
+        }
         rows.push(KnownGap {
             case: case.trim().to_owned(),
             venue: venue.trim().to_owned(),
@@ -611,7 +766,27 @@ pub fn parse(text: &str) -> Result<Vec<KnownGap>, String> {
             waiting_on: waiting_on.trim().to_owned(),
         });
     }
+    for once in rows.iter().filter(|row| row.of_every_case()) {
+        let again = rows.iter().find(|row| {
+            !row.of_every_case()
+                && once.covers((&row.case, row.expects, &row.site, row.answer.as_str()))
+        });
+        if let Some(again) = again {
+            return Err(format!(
+                "known-gaps-rt.tsv: the row of {} at {} says again what the row of every case says \
+                 of {}: drop it",
+                again.case, again.site, once.answer
+            ));
+        }
+    }
     Ok(rows)
+}
+
+/// The row of `ledger` that keeps `case` off `venue`, because the venue's driver ends the process in
+/// it ([`Expects::Ends`]).
+pub fn ending<'a>(ledger: &'a [KnownGap], case: &str, venue: &Venue) -> Option<&'a KnownGap> {
+    let mut rows = ledger.iter();
+    rows.find(|gap| gap.expects == Expects::Ends && gap.case == case && gap.covers_venue(venue))
 }
 
 /// One gap a run held, as a ledger row is written: the case, the verdict, the site and the answer.
@@ -669,19 +844,49 @@ pub fn against(rows: &[Replayed], ledger: &[KnownGap]) -> Vec<Expectation> {
     // The other direction, which is what keeps the file from rotting into a silencer: a row the
     // run no longer holds is a gap that looks fixed, and the ledger has to lose it. Held per
     // venue, and only against the cases a run selected, so replaying one case does not read the
-    // rest as fixed and a run on one venue does not read another venue's rows as fixed.
-    for gap in ledger {
+    // rest as fixed and a run on one venue does not read another venue's rows as fixed. A row of a
+    // driver that loses writes is held in neither direction (`crate::lost_writes`), and so is any
+    // row where the venue lacks a feature its case needs: a row that names a driver covers each of
+    // its cards, and one without the feature compared nothing the row speaks of.
+    for gap in ledger.iter().filter(|gap| gap.of_every_case()) {
+        let met = |(_, gaps): &(&Replayed, BTreeSet<Key>)| {
+            gaps.iter().any(|(case, expects, site, answer)| {
+                gap.covers((case, *expects, site.as_str(), answer.as_str()))
+            })
+        };
+        if held.iter().any(met) {
+            continue;
+        }
+        let ran: BTreeSet<&str> = rows.iter().map(|row| row.case.as_str()).collect();
+        if (crate::cases::all().iter()).all(|case| ran.contains(case.name())) {
+            found.push(Expectation::NoLongerHeld {
+                gap: gap.clone(),
+                venue: "every venue of the run".to_owned(),
+                now: Now::Matches,
+            });
+        }
+    }
+    let each = |gap: &&KnownGap| gap.expects != Expects::Loses && !gap.of_every_case();
+    for gap in ledger.iter().filter(each) {
         for (row, gaps) in &held {
             if row.case != gap.case || !gap.covers_venue(&row.venue) || !compared(row) {
                 continue;
             }
-            let still = gaps.iter().any(|(case, expects, site, answer)| {
-                gap.covers((case, *expects, site.as_str(), answer.as_str()))
-            });
+            let lacking = matches!(row.verdict, Verdict::LacksFeature { .. });
+            if lacking && gap.expects != Expects::Ends {
+                continue;
+            }
+            let still = match gap.expects {
+                // The case did not run, which is all the row states.
+                Expects::Ends => lacking,
+                Expects::Refused | Expects::Divergent | Expects::Loses => {
+                    gaps.iter().any(|(case, expects, site, answer)| {
+                        gap.covers((case, *expects, site.as_str(), answer.as_str()))
+                    })
+                }
+            };
             if !still {
-                let now = if matches!(row.verdict, Verdict::LacksFeature { .. }) {
-                    Now::LacksFeature
-                } else if gaps.iter().any(|(_, _, site, _)| *site == gap.site) {
+                let now = if gaps.iter().any(|(_, _, site, _)| *site == gap.site) {
                     Now::Differs
                 } else {
                     Now::Matches

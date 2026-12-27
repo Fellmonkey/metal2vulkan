@@ -21,14 +21,14 @@ use super::nan::NanTest;
 use super::ops::{self, BitcastPlan, CastKind};
 use crate::air::ir::{BinOp as AirBin, FloatPredicate, IntFlags, IntPredicate};
 use crate::device::DeviceProfile;
-use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::testing::{buffer_slot, spirv_insts};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder, QuantizeForm};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{FuncId, GlobalId, TypeId, Value};
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spirv::ir::{
     natural_layout, BinOp, ConstBits, Constant, Contraction, ConvOp, ExecMode, ExecModel, GlslOp,
-    Inst, IoDir, LayoutRule, MemAccess, StorageClass, Type, TypedModule,
+    Inst, IoDir, LayoutRule, MemAccess, StorageClass, Type, TypedModule, ValueOrigin,
 };
 use crate::spirv::testing::{assert_valid, committed_profiles};
 
@@ -97,14 +97,6 @@ fn words(f: Form) -> usize {
 
 // ---- Kernel ----
 
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
 fn u32_ty(b: &mut ModuleBuilder) -> BResult<TypeId> {
     b.ty(Type::Int {
         width: 32,
@@ -123,7 +115,7 @@ fn buffer(b: &mut ModuleBuilder, index: u32) -> BResult<GlobalId> {
         members: [rta].into(),
         layout: Some(layout),
     })?;
-    b.resource(slot(index), StorageClass::StorageBuffer, block)
+    b.resource(buffer_slot(index), StorageClass::StorageBuffer, block)
 }
 
 fn k32(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
@@ -315,7 +307,7 @@ fn kernel_defs(
 ) -> BResult<TypedModule> {
     let mut b = ModuleBuilder::new();
     b.set_quantize_form(QuantizeForm::Controlled);
-    b.set_half_controls(true);
+    b.set_sixteen_bit_half(true);
     let outb = buffer(&mut b, 0)?;
     let inb = buffer(&mut b, 1)?;
     let funcs = defs(&mut b)?;
@@ -357,6 +349,7 @@ fn kernel_defs(
         if let Err(e) = crate::spirv::dead::remove_dead_keeping(&mut m, &offers, &mut meter) {
             panic!("remove_dead_keeping: {e:?}");
         }
+        m.rederive()?;
     }
     Ok(m)
 }
@@ -535,12 +528,12 @@ fn dispatch_module(
     let res = Resources {
         buffers: vec![
             Buffer {
-                slot: Some(slot(0)),
+                slot: Some(buffer_slot(0)),
                 address: None,
                 bytes: vec![0; n * words(out) * 4],
             },
             Buffer {
-                slot: Some(slot(1)),
+                slot: Some(buffer_slot(1)),
                 address: None,
                 bytes: input.iter().flat_map(|w| w.to_le_bytes()).collect(),
             },
@@ -919,6 +912,88 @@ fn integer_operators_on_vectors_work_per_lane() {
             },
             false,
         );
+    }
+}
+
+/// A 64-bit add of a constant in `[2^31, 2^32)`, or a subtraction of one or of its negative, goes
+/// by words with one carry a lane, and answers LLVM's result with and without a carry out of the
+/// low word; with any other constant it stays one add. No 64-bit add takes such a constant:
+/// [`check`]'s validation refuses the module (`spirv::testing::check_words_valid`).
+#[test]
+fn a_64_bit_sum_with_a_constant_that_reads_negative_in_32_bits_goes_by_words() {
+    const BIT: u64 = 1 << 31;
+    const TOP: u64 = 1 << 32;
+    let edges = [
+        0,
+        1,
+        BIT - 1,
+        BIT,
+        BIT + 1,
+        TOP - 1,
+        TOP,
+        TOP + BIT - 1,
+        TOP + BIT,
+    ];
+    let mut vals: Vec<u64> = (edges.iter())
+        .flat_map(|&e| [e, e.wrapping_neg(), e ^ (1 << 63)])
+        .collect();
+    vals.sort_unstable();
+    vals.dedup();
+    let constant = |fb: &mut FunctionBuilder<'_>, f: Form, lanes: &[u64]| -> BResult<Value> {
+        let elem = fb.uint_ty(64)?;
+        let parts = (lanes.iter())
+            .map(|&k| fb.module().scalar_const(elem, k))
+            .collect::<BResult<Vec<_>>>()?;
+        let c = match parts.as_slice() {
+            [c] => *c,
+            _ => {
+                let ty = ops::ty(fb, f)?;
+                let parts = parts.into();
+                fb.module().constant(Constant::Composite { ty, parts })?
+            }
+        };
+        fb.module().const_value(c)
+    };
+    // Each constant, and whether an add and a subtraction of it go by words.
+    let table: [(&[u64], bool, bool); 10] = [
+        (&[BIT - 1], false, false),
+        (&[BIT], true, true),
+        (&[BIT + 0x1234], true, true),
+        (&[TOP - 1], true, true),
+        (&[TOP], false, false),
+        (&[TOP + BIT], false, false),
+        (&[BIT.wrapping_neg()], false, true),
+        (&[(TOP - 1).wrapping_neg()], false, true),
+        (&[BIT, 5], true, true),
+        (&[TOP, BIT - 1], false, false),
+    ];
+    for (k, added, subtracted) in table {
+        let n = k.len();
+        let f = if n == 1 {
+            int(64)
+        } else {
+            vec(int(64), n as u8)
+        };
+        let cases: Vec<Case> = (0..vals.len())
+            .map(|i| vec![(0..n).map(|l| vals[(i + l) % vals.len()]).collect()])
+            .collect();
+        for (op, first, words) in [
+            (AirBin::Add, false, added),
+            (AirBin::Add, true, added),
+            (AirBin::Sub, false, subtracted),
+        ] {
+            let what = format!("{op:?} of {k:#x?}, the constant first: {first}");
+            let body = |fb: &mut FunctionBuilder<'_>, x: &[Value]| -> BResult<Value> {
+                let c = constant(fb, f, k)?;
+                let (a, b) = if first { (c, x[0]) } else { (x[0], c) };
+                ops::int_binary(fb, op, IntFlags::NONE, f, true, a, b)
+            };
+            let m = kernel_with(&[f], f, &body, true, false).expect("the kernel");
+            let carries = if words { n } else { 0 };
+            assert_eq!(count(&m, BinOp::IAddCarry), carries, "{what}");
+            let want = |c: &Case| (0..n).map(|l| llvm_int(op, 64, c[0][l], k[l])).collect();
+            check(&what, &[f], f, &body, &cases, &want, false);
+        }
     }
 }
 
@@ -1744,6 +1819,275 @@ fn sixty_four_bit_bit_fields_work_per_lane() {
     );
 }
 
+/// `extract_bits` whose base is a literal, or a vector with a literal lane, answers its definition
+/// with a computed offset, a computed count and both, and no bit-field extract of its has a literal
+/// for its base: Mesa's compiler for Intel's GPUs reads one of 16 bits twice over.
+#[test]
+fn a_field_of_a_literal_is_taken_from_a_shift() {
+    let mut rng = Rng(0x0B1F_0B1F);
+    for (bits, s) in [8u8, 16, 32]
+        .into_iter()
+        .flat_map(|bits| [Sign::Signed, Sign::Unsigned].map(|s| (bits, s)))
+    {
+        let (f, word) = (int(bits), int(32));
+        let (pair, n) = (vec(f, 2), u64::from(bits));
+        let op = IntFn::ExtractBits(s);
+        let (x, small) = (int_values(bits, &mut rng, 1)[0], n / 2 - 1);
+        let mut literals = int_values(bits, &mut rng, 3);
+        literals.extend([1, 7, 0x1234, 0x8000, 0xFFFF].map(|v| v & ops::ones(bits)));
+        for literal in literals {
+            // The fixed offset or count, where one is a literal too.
+            for (offset, count) in [(None, None), (Some(small), None), (None, Some(small))] {
+                let what = format!("{op:?} i{bits} {literal:#x} at {offset:?} of {count:?}");
+                let amounts = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| -> BResult<[Value; 2]> {
+                    let at = |fb: &mut FunctionBuilder<'_>, fixed: Option<u64>, x| match fixed {
+                        Some(k) => ops::splat(fb, word, k),
+                        None => Ok(x),
+                    };
+                    Ok([at(fb, offset, xs[1])?, at(fb, count, xs[2])?])
+                };
+                let alone = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| -> BResult<Value> {
+                    let base = ops::splat(fb, f, literal)?;
+                    let [offset, count] = amounts(fb, xs)?;
+                    math::int_fn(fb, op, f, &[base, offset, count])
+                };
+                let beside = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| -> BResult<Value> {
+                    let base = ops::splat(fb, pair, literal)?;
+                    let both = super::narrow::insert(fb, base, xs[0], 1)?;
+                    let [offset, count] = amounts(fb, xs)?;
+                    math::int_fn(fb, op, pair, &[both, offset, count])
+                };
+                let fields = (0..=n).flat_map(|at| (0..=n - at).map(move |of| (at, of)));
+                let cases: Vec<Case> = fields
+                    .map(|(at, of)| (offset.unwrap_or(at), count.unwrap_or(of)))
+                    .filter(|(at, of)| at + of <= n)
+                    .map(|(at, of)| vec![vec![x], vec![at], vec![of]])
+                    .collect();
+                let answer = |of: u64, c: &Case| int_ref(op, bits, &[of, c[1][0], c[2][0]]);
+                let ins = [f, word, word];
+                let lone = |c: &Case| Some(vec![answer(literal, c)?]);
+                check(&what, &ins, f, &alone, &cases, &lone, false);
+                let two = |c: &Case| Some(vec![answer(literal, c)?, answer(x, c)?]);
+                check(&what, &ins, pair, &beside, &cases, &two, false);
+                for (out, body) in [(f, &alone as Body<'_>), (pair, &beside)] {
+                    let m = kernel(&ins, out, body).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    for inst in m.blocks().iter().flat_map(|b| b.insts.iter()) {
+                        if let Inst::BitFieldExtract { base, .. } = inst.inst {
+                            let origin = m.value(base).map(|v| v.origin);
+                            assert!(!matches!(origin, Ok(ValueOrigin::Const(_))), "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A saturating signed 64-bit sum or difference with a literal on either side, in every lane or in
+/// one, answers its definition, and chooses no end after the fact: NVIDIA's driver 620.85.02 on an
+/// RTX 2080 drops that choice for some literals.
+#[test]
+fn a_long_saturated_beside_a_literal_is_held_before_the_sum() {
+    let (f, pair) = (int(64), vec(int(64), 2));
+    let mut rng = Rng(0x0B1F_0B21);
+    let xs = int_values(64, &mut rng, 4);
+    let (least, most) = (1u64 << 63, u64::MAX >> 1);
+    let near = [least + 1, most - 1, most - 100, least + 100];
+    let xs: Vec<u64> = xs.into_iter().chain(near).collect();
+    let cases: Vec<Case> = xs.iter().map(|&x| vec![vec![x], vec![!x]]).collect();
+    let other = 0x0123_4567_89AB_CDEF;
+    for literal in xs.iter().copied().chain([0, 1, 7, u64::MAX, least, most]) {
+        for (op, last) in [IntFn::AddSat(Sign::Signed), IntFn::SubSat(Sign::Signed)]
+            .into_iter()
+            .flat_map(|op| [true, false].map(|last| (op, last)))
+        {
+            let what = format!("{op:?} {literal:#x} last {last}");
+            let order = |x, c| if last { [x, c] } else { [c, x] };
+            let of = |x, c| int_ref(op, 64, &order(x, c));
+            let alone = |fb: &mut FunctionBuilder<'_>, v: &[Value]| {
+                let c = ops::splat(fb, f, literal)?;
+                math::int_fn(fb, op, f, &if last { [v[0], c] } else { [c, v[0]] })
+            };
+            // A literal of its own in each lane, and one beside a computed number.
+            let both = |fb: &mut FunctionBuilder<'_>, v: &[Value]| {
+                let c = ops::literals(fb, pair, &[literal, other])?;
+                let t = ops::ty(fb, pair)?;
+                let x = fb.composite_construct(t, &[v[0], v[1]])?;
+                math::int_fn(fb, op, pair, &if last { [x, c] } else { [c, x] })
+            };
+            let beside = |fb: &mut FunctionBuilder<'_>, v: &[Value]| {
+                let c = ops::splat(fb, pair, literal)?;
+                let c = super::narrow::insert(fb, c, v[1], 1)?;
+                let t = ops::ty(fb, pair)?;
+                let x = fb.composite_construct(t, &[v[0], v[0]])?;
+                math::int_fn(fb, op, pair, &if last { [x, c] } else { [c, x] })
+            };
+            let ins = [f, f];
+            let lone = |c: &Case| Some(vec![of(c[0][0], literal)?]);
+            check(&what, &ins, f, &alone, &cases, &lone, false);
+            let two = |c: &Case| Some(vec![of(c[0][0], literal)?, of(c[1][0], other)?]);
+            check(&what, &ins, pair, &both, &cases, &two, false);
+            let one = |c: &Case| Some(vec![of(c[0][0], literal)?, of(c[0][0], c[1][0])?]);
+            check(&what, &ins, pair, &beside, &cases, &one, false);
+            for (out, body, chosen) in [
+                (f, &alone as Body<'_>, 0),
+                (pair, &both, 0),
+                (pair, &beside, 1),
+            ] {
+                let m = kernel(&ins, out, body).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let insts = m.blocks().iter().flat_map(|b| b.insts.iter());
+                let chooses = insts
+                    .filter(|i| matches!(i.inst, Inst::Select { .. }))
+                    .count();
+                assert_eq!(chooses, chosen, "{what}");
+            }
+        }
+    }
+}
+
+/// `addsat`, `subsat` and `absdiff` of unsigned 64-bit numbers, one of them a literal, answer their
+/// definitions out of 32-bit sums and carries: no 64-bit sum or difference and no comparison of sizes is
+/// left for NVIDIA's driver to make a saturating instruction of. Two computed numbers saturate the
+/// same way.
+#[test]
+fn an_unsigned_long_beside_a_literal_is_summed_in_halves() {
+    let (f, pair) = (int(64), vec(int(64), 2));
+    let mut rng = Rng(0x0B1F_0B22);
+    let xs = int_values(64, &mut rng, 4);
+    let near = [1, 7, 8, (1 << 32) - 1, 1 << 32, 1 << 63, u64::MAX - 100];
+    let xs: Vec<u64> = xs.into_iter().chain(near).collect();
+    let cases: Vec<Case> = xs.iter().map(|&x| vec![vec![x], vec![!x]]).collect();
+    let halved = |what: &str, out, body: Body<'_>, sums| {
+        let m = kernel(&[f, f], out, body).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(count(&m, BinOp::IAddCarry), sums, "{what}");
+        for op in [BinOp::ISub, BinOp::ULessThan, BinOp::UGreaterThan] {
+            assert_eq!(count(&m, op), 0, "{what}: {op:?}");
+        }
+    };
+    for (op, sums) in [
+        (IntFn::AddSat(Sign::Unsigned), 3),
+        (IntFn::SubSat(Sign::Unsigned), 3),
+        (IntFn::AbsDiff(Sign::Unsigned), 4),
+    ] {
+        for (literal, last) in xs.iter().flat_map(|&c| [(c, true), (c, false)]) {
+            let what = format!("{op:?} {literal:#x} last {last}");
+            let order = |x, c| if last { [x, c] } else { [c, x] };
+            let alone = |fb: &mut FunctionBuilder<'_>, v: &[Value]| {
+                let c = ops::splat(fb, f, literal)?;
+                math::int_fn(fb, op, f, &order(v[0], c))
+            };
+            let beside = |fb: &mut FunctionBuilder<'_>, v: &[Value]| {
+                let c = ops::splat(fb, pair, literal)?;
+                let c = super::narrow::insert(fb, c, v[1], 1)?;
+                let t = ops::ty(fb, pair)?;
+                let x = fb.composite_construct(t, &[v[0], v[0]])?;
+                math::int_fn(fb, op, pair, &if last { [x, c] } else { [c, x] })
+            };
+            let of = |x, c| int_ref(op, 64, &if last { [x, c] } else { [c, x] });
+            let lone = |c: &Case| Some(vec![of(c[0][0], literal)?]);
+            check(&what, &[f, f], f, &alone, &cases, &lone, false);
+            let two = |c: &Case| Some(vec![of(c[0][0], literal)?, of(c[0][0], c[1][0])?]);
+            check(&what, &[f, f], pair, &beside, &cases, &two, false);
+            halved(&what, f, &alone, sums);
+            halved(&what, pair, &beside, sums);
+        }
+    }
+    for op in [IntFn::AddSat(Sign::Unsigned), IntFn::SubSat(Sign::Unsigned)] {
+        let computed = |fb: &mut FunctionBuilder<'_>, v: &[Value]| math::int_fn(fb, op, f, v);
+        halved(&format!("{op:?} computed"), f, &computed, 3);
+    }
+}
+
+/// A logical shift of a literal with a clear top bit, of an AND with one, and of a vector with such a
+/// lane, by a computed amount answers its definition, and no `OpShiftRightLogical` of it has such a
+/// base: Mesa's compiler for Intel's GPUs joins one with a mask to a bit-field extract. A literal
+/// with its top bit set keeps the logical shift.
+#[test]
+fn a_literal_is_shifted_down_with_the_arithmetic_shift() {
+    let (word, pair) = (int(32), vec(int(32), 2));
+    let shr = |x: u64, by: u64| (x & ops::ones(32)) >> by;
+    let mut rng = Rng(0x0B1F_0B20);
+    let x = int_values(32, &mut rng, 1)[0] | 1 << 31;
+    let cases: Vec<Case> = (0..32).map(|by| vec![vec![x], vec![by]]).collect();
+    let down = |fb: &mut FunctionBuilder<'_>, f, a, b| {
+        ops::int_binary(fb, AirBin::LShr, IntFlags::NONE, f, true, a, b)
+    };
+    let both = |fb: &mut FunctionBuilder<'_>, by| {
+        let t = ops::ty(fb, pair)?;
+        fb.composite_construct(t, &[by, by])
+    };
+    for literal in [
+        0u64,
+        1,
+        7,
+        0x1234,
+        0xFFFF,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0xFFFF_FFFB,
+    ] {
+        let clear = literal >> 31 == 0;
+        let alone = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| {
+            let base = ops::splat(fb, word, literal)?;
+            down(fb, word, base, xs[1])
+        };
+        let masked = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| {
+            let mask = ops::splat(fb, word, literal)?;
+            let flags = IntFlags::NONE;
+            let base = ops::int_binary(fb, AirBin::And, flags, word, true, xs[0], mask)?;
+            down(fb, word, base, xs[1])
+        };
+        let beside = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| {
+            let base = ops::splat(fb, pair, literal)?;
+            let base = super::narrow::insert(fb, base, xs[0], 1)?;
+            let by = both(fb, xs[1])?;
+            down(fb, pair, base, by)
+        };
+        let splat = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| {
+            let base = ops::splat(fb, pair, literal)?;
+            let by = both(fb, xs[1])?;
+            down(fb, pair, base, by)
+        };
+        let of = |v: u64| move |c: &Case| vec![shr(v, c[1][0])];
+        let two = |v: u64| move |c: &Case| vec![shr(literal, c[1][0]), shr(v, c[1][0])];
+        // The logical shifts left: none where the literal's top bit is clear, but the vector's
+        // whole one, for the lane beside the literal.
+        type Answer<'a> = &'a dyn Fn(&Case) -> Vec<u64>;
+        let forms: [(&str, Form, Body<'_>, Answer<'_>, usize); 4] = [
+            ("alone", word, &alone, &of(literal), 0),
+            ("masked", word, &masked, &of(x & literal), 0),
+            ("beside", pair, &beside, &two(x), 1),
+            ("both", pair, &splat, &two(literal), 0),
+        ];
+        for (name, out, body, answer, logical) in forms {
+            let what = format!("{name} {literal:#x}");
+            check(
+                &what,
+                &[word, word],
+                out,
+                body,
+                &cases,
+                &|c| Some(answer(c)),
+                false,
+            );
+            let m = kernel(&[word, word], out, body).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let insts = m.blocks().iter().flat_map(|b| b.insts.iter());
+            let found = insts
+                .filter(|i| {
+                    matches!(
+                        i.inst,
+                        Inst::Binary {
+                            op: BinOp::ShiftRightLogical,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(found, if clear { logical } else { 1 }, "{what}");
+        }
+    }
+}
+
 /// A rotate or funnel shift by a constant amount ([`math::funnel_by`], which selection takes where
 /// the amount is a constant) answers its definition for every amount `c` in `0..2N` at 8, 16, 32 and
 /// 64 bits: `k = c mod N` is 0 and each in-range value, each twice. The reference is the run-time
@@ -1789,6 +2133,48 @@ fn funnel_shifts_by_a_constant_answer_their_definition() {
                 );
             }
         }
+    }
+}
+
+/// The binary operations `op` module `m` holds.
+fn count(m: &TypedModule, op: BinOp) -> usize {
+    let insts = m.blocks().iter().flat_map(|b| &b.insts);
+    insts
+        .filter(|n| matches!(n.inst, Inst::Binary { op: o, .. } if o == op))
+        .count()
+}
+
+/// An unsigned answer no wider than its operands is not masked in its container, a signed one,
+/// sign-extended there, is: so for `f32` to `uchar` and `char` too. [`integer_functions`] checks
+/// their values.
+#[test]
+fn an_unsigned_answer_inside_its_width_takes_no_mask() {
+    let f = int(8);
+    for s in [Sign::Unsigned, Sign::Signed] {
+        let kept = usize::from(s == Sign::Signed);
+        for op in [
+            IntFn::AbsDiff(s),
+            IntFn::Min(s),
+            IntFn::Max3(s),
+            IntFn::Median3(s),
+            IntFn::Clamp(s),
+            IntFn::MulHi(s),
+            IntFn::ExtractBits(s),
+        ] {
+            let ins = vec![f; op.arity()];
+            let answer = |fb: &mut FunctionBuilder<'_>, x: &[Value]| math::int_fn(fb, op, f, x);
+            let m = kernel(&ins, f, &answer).unwrap_or_else(|e| panic!("{op:?}: {e:?}"));
+            assert_eq!(count(&m, BinOp::BitwiseAnd), kept, "{op:?}");
+        }
+        let kind = ConvertKind::ToInt {
+            signed: s == Sign::Signed,
+            round: None,
+        };
+        let convert = |fb: &mut FunctionBuilder<'_>, x: &[Value]| {
+            math::convert(fb, kind, float(32), f, x[0], NanTest::IsNan)
+        };
+        let m = kernel(&[float(32)], f, &convert).expect("convert");
+        assert_eq!(count(&m, BinOp::BitwiseAnd), kept, "f32 to {s:?} i8");
     }
 }
 
@@ -2127,8 +2513,9 @@ fn median3_ref(b: [u64; 3], val: &dyn Fn(u64) -> f64) -> u64 {
 
 /// The answer of float function `op` on `bits`-bit operands `a` as its lowering's instructions
 /// give it on the interpreter (one answer Vulkan allows): `fabs`, `sign`, `fract` and `median3`
-/// the device's `FAbs`, `FSign`, `Fract`, `NMin` and `NMax`, `round` its composition. `None` where
-/// the instruction's answer is undefined (`FSign` of a NaN).
+/// the device's `FAbs`, `FSign`, `Fract`, `NMin` and `NMax`, `round` its composition, and `sign`
+/// Metal's `+0` of a NaN and of either zero. `None` where the instruction's answer is open (`FSign` of a NaN,
+/// which the `sign` of a call with `nnan` is).
 fn float_ref(op: FloatFn, bits: u8, a: &[u64]) -> Option<u64> {
     let x = |i: usize| fval(bits, a[i]);
     // Compute in the operand width.
@@ -2160,15 +2547,17 @@ fn float_ref(op: FloatFn, bits: u8, a: &[u64]) -> Option<u64> {
                 d
             })
         }
-        FloatFn::Sign => {
+        FloatFn::Sign | FloatFn::FastSign => {
             let v = x(0);
             if v.is_nan() {
-                return None;
+                return (op == FloatFn::Sign).then_some(0);
             }
             r(if v > 0.0 {
                 1.0
             } else if v < 0.0 {
                 -1.0
+            } else if op == FloatFn::Sign {
+                0.0
             } else {
                 v
             })
@@ -2180,9 +2569,7 @@ fn float_ref(op: FloatFn, bits: u8, a: &[u64]) -> Option<u64> {
         FloatFn::Clamp => r(min(max(x(0), x(1)), x(2))),
         FloatFn::Min3 => r(min(min(x(0), x(1)), x(2))),
         FloatFn::Max3 => r(max(max(x(0), x(1)), x(2))),
-        FloatFn::Median3 | FloatFn::FastMedian3 => {
-            Some(median3_ref([a[0], a[1], a[2]], &|b| fval(bits, b)))
-        }
+        FloatFn::Median3 => Some(median3_ref([a[0], a[1], a[2]], &|b| fval(bits, b))),
         FloatFn::Mix | FloatFn::MulAdd => {
             // Rounded per operation in the operand width.
             if bits == 32 {
@@ -2313,6 +2700,7 @@ fn exact_float_functions_answer_their_instructions() {
         FloatFn::Fract,
         FloatFn::FastFract,
         FloatFn::Sign,
+        FloatFn::FastSign,
         FloatFn::Saturate,
         FloatFn::Min,
         FloatFn::Max,
@@ -2322,7 +2710,6 @@ fn exact_float_functions_answer_their_instructions() {
         FloatFn::Min3,
         FloatFn::Max3,
         FloatFn::Median3,
-        FloatFn::FastMedian3,
         FloatFn::Mix,
         FloatFn::MulAdd,
         FloatFn::Sqrt,
@@ -2378,19 +2765,67 @@ fn exact_float_functions_answer_their_instructions() {
     }
 }
 
+/// `sign` of a NaN is `+0` ("Returns 0.0 if x is a NaN", MSL section 6.2), and so is that of either
+/// zero, as Metal answers it: of every NaN, quiet and signaling, of either sign, on `float`, `half`
+/// and `bfloat`, scalar and vector. `FSign`, which may answer a NaN `±1` or `±0`, never reads one.
+#[test]
+fn sign_of_a_nan_or_a_zero_is_positive_zero() {
+    let halves = [0x7E00u64, 0xFE00, 0x7C01, 0xFC01, 0x7FFF, 0xFFFF, 0, 0x8000];
+    let bfloats = [0x7FC0u64, 0xFFC0, 0x7F81, 0xFF81, 0x7FFF, 0xFFFF, 0, 0x8000];
+    let mut floats: Vec<u64> = nan_operands()
+        .into_iter()
+        .filter(|&x| is_nan(float(32), x))
+        .collect();
+    assert_eq!(floats.len(), 9);
+    floats.extend([0, 0x8000_0000]);
+    for (lane, zeroed, one, below) in [
+        (float(32), &floats[..], 0x3F80_0000u64, 0xBF80_0000u64),
+        (float(16), &halves[..], 0x3C00, 0xBC00),
+        (bfloat(), &bfloats[..], 0x3F80, 0xBF80),
+    ] {
+        for lanes in [1u8, 3] {
+            let f = vec(lane, lanes);
+            let count = usize::from(lanes);
+            // The operand in the first lane, one and minus one in the others.
+            let cases: Vec<Case> = zeroed
+                .iter()
+                .map(|&x| vec![[x, one, below][..count].to_vec()])
+                .collect();
+            check_accept(
+                &format!("sign of a NaN or a zero on {f:?}"),
+                &[f],
+                f,
+                &|fb, x| {
+                    math::float_fn(
+                        fb,
+                        FloatFn::Sign,
+                        f,
+                        Contraction::Forbidden,
+                        x,
+                        &Lib::instructions(),
+                    )
+                },
+                &cases,
+                &|_| Some([0, one, below][..count].to_vec()),
+                &|got, want| got == want,
+            );
+        }
+    }
+}
+
 /// The functions the device has an instruction for are that instruction, on `float` and on a
 /// `half` held in `float`: `exp`, `log`, `pow` and `powr`'s magnitude, `sinh`, `cosh`, `tanh`
 /// (`Exp`, `Log`, `Pow`, `Sinh`, `Cosh`, `Tanh`, with no `Exp2` or `Log2` composition of Metal's),
-/// the fast `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh` and `atanh` (the instruction alone, with no
-/// flush past Metal's last evaluated quadrant and no MSL Table 8.2 formula), `fabs`, `sign`,
-/// `fract` and `fast::fract` (`FAbs`, `FSign`, `Fract`, with no bit operation), `median3` (`NMin`
+/// `sin`, `cos`, `tan` and `atanh` (in both modes the instruction alone, with no flush past Metal's
+/// last evaluated quadrant and no MSL Table 8.2 formula), `fabs`, the `sign` of a call with
+/// `nnan`, `fract` and `fast::fract` (`FAbs`, `FSign`, `Fract`, with no bit operation), `median3` (`NMin`
 /// and `NMax` alone), `mix` (`FMix`) and `fast::sqrt` (`Sqrt`). `round` is Metal's from the
 /// device's `Trunc`.
 #[test]
 fn functions_with_an_instruction_are_that_instruction() {
     use crate::spv::GlslStd450Op as G;
-    const OP_EXT_INST: u32 = 12;
-    const OP_BITCAST: u32 = 124;
+    const OP_EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
+    const OP_BITCAST: u32 = crate::spv::Op::Bitcast as u32;
     let read = |op: FloatFn, f: Form, lib: Lib| {
         let m = kernel(&vec![f; op.arity()], f, &|fb, a| {
             math::float_fn(fb, op, f, Contraction::Forbidden, a, &lib)
@@ -2398,25 +2833,20 @@ fn functions_with_an_instruction_are_that_instruction() {
         .expect("kernel");
         let words = crate::spirv::serialize::serialize(m).expect("words").words;
         let (mut ext, mut bitcasts) = (Vec::new(), 0);
-        let mut i = 5;
-        while i < words.len() {
-            let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+        for inst in spirv_insts(&words) {
+            let code = inst[0] & 0xFFFF;
             if code == OP_EXT_INST {
-                ext.extend(words.get(i + 4).copied());
+                ext.extend(inst.get(4).copied());
             }
             bitcasts += usize::from(code == OP_BITCAST);
-            i += n.max(1);
         }
         (ext, bitcasts)
     };
-    let cases: [(FloatFn, &[G]); 22] = [
-        (FloatFn::FastSin, &[G::Sin]),
-        (FloatFn::FastCos, &[G::Cos]),
-        (FloatFn::FastTan, &[G::Tan]),
-        (FloatFn::FastSinh, &[G::Sinh]),
-        (FloatFn::FastCosh, &[G::Cosh]),
-        (FloatFn::FastTanh, &[G::Tanh]),
-        (FloatFn::FastAtanh, &[G::Atanh]),
+    let cases: [(FloatFn, &[G]); 19] = [
+        (FloatFn::Sin, &[G::Sin]),
+        (FloatFn::Cos, &[G::Cos]),
+        (FloatFn::Tan, &[G::Tan]),
+        (FloatFn::Atanh, &[G::Atanh]),
         (FloatFn::Exp, &[G::Exp]),
         (FloatFn::Log, &[G::Log]),
         (FloatFn::Sinh, &[G::Sinh]),
@@ -2425,7 +2855,7 @@ fn functions_with_an_instruction_are_that_instruction() {
         (FloatFn::Pow, &[G::Pow]),
         (FloatFn::Powr, &[G::Pow]),
         (FloatFn::Abs, &[G::FAbs]),
-        (FloatFn::Sign, &[G::FSign]),
+        (FloatFn::FastSign, &[G::FSign]),
         (FloatFn::Fract, &[G::Fract]),
         (FloatFn::FastFract, &[G::Fract]),
         (FloatFn::Median3, &[G::NMin, G::NMax]),
@@ -2440,17 +2870,7 @@ fn functions_with_an_instruction_are_that_instruction() {
                 let f = vec(lane, lanes);
                 for (op, want) in cases {
                     // `refine_float` gives a narrow call no fast function.
-                    let fast = matches!(
-                        op,
-                        FloatFn::FastSqrt
-                            | FloatFn::FastSin
-                            | FloatFn::FastCos
-                            | FloatFn::FastTan
-                            | FloatFn::FastSinh
-                            | FloatFn::FastCosh
-                            | FloatFn::FastTanh
-                            | FloatFn::FastAtanh
-                    );
+                    let fast = op == FloatFn::FastSqrt;
                     if fast && lane.float_fmt() == Some(FloatFmt::Half) {
                         continue;
                     }
@@ -2469,15 +2889,12 @@ fn functions_with_an_instruction_are_that_instruction() {
                             | FloatFn::Sinh
                             | FloatFn::Cosh
                             | FloatFn::Tanh
-                            | FloatFn::FastSin
-                            | FloatFn::FastCos
-                            | FloatFn::FastTan
-                            | FloatFn::FastSinh
-                            | FloatFn::FastCosh
-                            | FloatFn::FastTanh
-                            | FloatFn::FastAtanh
+                            | FloatFn::Sin
+                            | FloatFn::Cos
+                            | FloatFn::Tan
+                            | FloatFn::Atanh
                             | FloatFn::Abs
-                            | FloatFn::Sign
+                            | FloatFn::FastSign
                             | FloatFn::FastFract
                             | FloatFn::Mix
                             | FloatFn::FastSqrt
@@ -2488,7 +2905,7 @@ fn functions_with_an_instruction_are_that_instruction() {
                     if matches!(
                         op,
                         FloatFn::Abs
-                            | FloatFn::Sign
+                            | FloatFn::FastSign
                             | FloatFn::Fract
                             | FloatFn::FastFract
                             | FloatFn::Median3
@@ -2498,11 +2915,9 @@ fn functions_with_an_instruction_are_that_instruction() {
                         let m = kernel(&vec![f; op.arity()], f, &|_, a| Ok(a[0])).expect("kernel");
                         let words = crate::spirv::serialize::serialize(m).expect("words").words;
                         let mut own = 0;
-                        let mut i = 5;
-                        while i < words.len() {
-                            let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+                        for inst in spirv_insts(&words) {
+                            let code = inst[0] & 0xFFFF;
                             own += usize::from(code == OP_BITCAST);
-                            i += n.max(1);
                         }
                         assert_eq!(bitcasts, own, "{what}: on the bits");
                     }
@@ -2555,18 +2970,16 @@ fn round_adds_its_step_without_contraction() {
                 .expect("kernel");
                 let words = crate::spirv::serialize::serialize(m).expect("words").words;
                 let (mut adds, mut uncontracted) = (Vec::new(), Vec::new());
-                let mut i = 5;
-                while i < words.len() {
-                    let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+                for inst in spirv_insts(&words) {
+                    let code = inst[0] & 0xFFFF;
                     if code == Op::FAdd as u32 {
-                        adds.extend(words.get(i + 2).copied());
+                        adds.extend(inst.get(2).copied());
                     }
                     if code == Op::Decorate as u32
-                        && words.get(i + 2) == Some(&(Decoration::NoContraction as u32))
+                        && inst.get(2) == Some(&(Decoration::NoContraction as u32))
                     {
-                        uncontracted.extend(words.get(i + 1).copied());
+                        uncontracted.extend(inst.get(1).copied());
                     }
-                    i += n.max(1);
                 }
                 assert_eq!(adds.len(), 1, "{what}: OpFAdds {adds:?}");
                 assert!(
@@ -2757,7 +3170,12 @@ fn half_nan_answers_follow_the_measured_states() {
                 "{op:?}"
             );
         }
-        for op in [FloatFn::Sign, FloatFn::Min, FloatFn::Median3] {
+        for op in [
+            FloatFn::Sign,
+            FloatFn::FastSign,
+            FloatFn::Min,
+            FloatFn::Median3,
+        ] {
             assert_eq!(function_answer(op, false, flagged, h), None, "{op:?}");
         }
         // Metal has no `fast_` `half` function.
@@ -2792,13 +3210,25 @@ fn half_nan_answers_follow_the_measured_states() {
     }
 }
 
-/// The float facts of a profile whose `half` fused multiply-add is the device's `float` `Fma`, and
-/// whose `float` functions are the device's.
-const DEVICE_FACTS: super::FloatFacts = super::FloatFacts {
-    routes: super::fma::Routes {
-        half: super::fma::Route::Native,
-    },
+/// The routes of a profile whose `half` fused multiply-add is the device's `float` `Fma`.
+const DEVICE_ROUTES: super::fma::Routes = super::fma::Routes {
+    half: super::fma::Route::Native,
 };
+
+/// [`super::float_call`], with the notes it records.
+fn noted_call(
+    op: FloatFn,
+    fast: bool,
+    fmf: crate::air::ir::FastMath,
+    f: Form,
+    routes: super::fma::Routes,
+) -> Option<(
+    super::FloatCall,
+    std::collections::BTreeSet<crate::pipeline::artifact::PrecisionNote>,
+)> {
+    let mut notes = std::collections::BTreeSet::new();
+    super::float_call(&mut notes, op, fast, fmf, f, routes).map(|call| (call, notes))
+}
 
 /// `ldexp` on `float` is lowered on the bits ([`math::ldexp_bits`]), which answer a NaN operand
 /// itself, bit for bit, as Metal does (`NanAnswer::Operand`): no NaN of the device's reaches the
@@ -2819,27 +3249,27 @@ fn float_ldexp_answers_metals_nan_itself() {
     let every = FastMath::ALL
         .iter()
         .fold(FastMath::NONE, |a, (b, _)| a.union(*b));
-    let facts = DEVICE_FACTS;
+    let routes = DEVICE_ROUTES;
     for fmf in [FastMath::NONE, every] {
-        let call = super::float_call(FloatFn::Ldexp, false, fmf, form(FloatFmt::F32), facts)
+        let call = noted_call(FloatFn::Ldexp, false, fmf, form(FloatFmt::F32), routes)
             .expect("float ldexp");
-        assert_eq!(call.nan, None, "{fmf:?}");
-        let noted = (call.notes.iter()).any(|n| matches!(n, PrecisionNote::NativeNanEncoding));
-        assert!(!noted, "{fmf:?}: {:?}", call.notes);
+        assert_eq!(call.0.nan, None, "{fmf:?}");
+        let noted = (call.1.iter()).any(|n| matches!(n, PrecisionNote::NativeNanEncoding));
+        assert!(!noted, "{fmf:?}: {:?}", call.1);
     }
-    let half = super::float_call(
+    let half = noted_call(
         FloatFn::Ldexp,
         false,
         FastMath::NONE,
         form(FloatFmt::Half),
-        facts,
+        routes,
     )
     .expect("half ldexp");
-    assert_eq!(half.nan, Some(A::Canonical));
+    assert_eq!(half.0.nan, Some(A::Canonical));
     assert!(
-        half.notes.contains(&PrecisionNote::NativeNanEncoding),
+        half.1.contains(&PrecisionNote::NativeNanEncoding),
         "{:?}",
-        half.notes
+        half.1
     );
 }
 
@@ -2857,30 +3287,28 @@ fn precise_pow_notes_its_measured_nan_as_the_devices() {
         held: Held::Float(FloatFmt::F32),
         lanes: 1,
     };
-    let facts = DEVICE_FACTS;
-    let call = super::float_call(FloatFn::Pow, false, FastMath::NONE, f, facts).expect("float pow");
-    assert_eq!(call.nan, Some(A::BaseToExponentOne));
+    let routes = DEVICE_ROUTES;
+    let call = noted_call(FloatFn::Pow, false, FastMath::NONE, f, routes).expect("float pow");
+    assert_eq!(call.0.nan, Some(A::BaseToExponentOne));
     assert!(
-        call.notes.contains(&PrecisionNote::NativeNanEncoding),
+        call.1.contains(&PrecisionNote::NativeNanEncoding),
         "{:?}",
-        call.notes
+        call.1
     );
-    let every_note = call.notes.iter();
+    let every_note = call.1.iter();
     assert!(
         !every_note
             .clone()
             .any(|n| *n == PrecisionNote::DeviceNanEncoding),
         "{:?}",
-        call.notes
+        call.1
     );
-    let sin = super::float_call(FloatFn::Sin, true, FastMath::NONE, f, facts).expect("fast sin");
-    assert_eq!(sin.nan, None);
+    let sin = noted_call(FloatFn::Sin, true, FastMath::NONE, f, routes).expect("fast sin");
+    assert_eq!(sin.0.nan, None);
     assert!(
-        sin.notes
-            .iter()
-            .any(|n| *n == PrecisionNote::DeviceNanEncoding),
+        sin.1.iter().any(|n| *n == PrecisionNote::DeviceNanEncoding),
         "{:?}",
-        sin.notes
+        sin.1
     );
 }
 
@@ -2896,10 +3324,10 @@ fn unary_denormals_are_the_device_s() {
     };
     for op in [FloatFn::Floor, FloatFn::Ceil, FloatFn::Abs, FloatFn::Trunc] {
         for fast in [false, true] {
-            let call = super::float_call(op, fast, FastMath::NONE, f, DEVICE_FACTS)
+            let call = noted_call(op, fast, FastMath::NONE, f, DEVICE_ROUTES)
                 .unwrap_or_else(|| panic!("{op:?}: no float call"));
             assert!(
-                call.notes.contains(&PrecisionNote::DeviceDenormals),
+                call.1.contains(&PrecisionNote::DeviceDenormals),
                 "{op:?}, fast {fast}"
             );
         }
@@ -2927,20 +3355,20 @@ fn float_sign_operations_are_the_device_instructions() {
         .fold(FastMath::NONE, |a, (b, _)| a.union(*b));
     for fmf in [FastMath::NONE, every] {
         for fast in [false, true] {
-            let call = super::float_call(FloatFn::Abs, fast, fmf, scalar(f), DEVICE_FACTS)
-                .expect("float fabs");
-            assert_eq!(call.nan, Some(A::Operand), "fast {fast}, {fmf:?}");
+            let call =
+                noted_call(FloatFn::Abs, fast, fmf, scalar(f), DEVICE_ROUTES).expect("float fabs");
+            assert_eq!(call.0.nan, Some(A::Operand), "fast {fast}, {fmf:?}");
             for note in [
                 PrecisionNote::NativeNanEncoding,
                 PrecisionNote::NativeTranscendentals,
                 PrecisionNote::DeviceDenormals,
             ] {
-                assert!(call.notes.contains(&note), "{note:?} {fmf:?}");
+                assert!(call.1.contains(&note), "{note:?} {fmf:?}");
             }
         }
-        let call = super::float_call(FloatFn::Abs, false, fmf, scalar(h), DEVICE_FACTS)
-            .expect("half fabs");
-        assert_eq!(call.nan, Some(A::CanonicalExact), "{fmf:?}");
+        let call =
+            noted_call(FloatFn::Abs, false, fmf, scalar(h), DEVICE_ROUTES).expect("half fabs");
+        assert_eq!(call.0.nan, Some(A::CanonicalExact), "{fmf:?}");
     }
     let mut vals = nan_operands();
     vals.extend([0x8000_0001, 0x807F_FFFF, 0x007F_FFFF, 0xFF7F_FFFF]);
@@ -3043,7 +3471,7 @@ fn nan_answers_follow_the_measured_flag_states() {
         (FloatFn::Atan, true, true, Some(A::Canonical)),
         (FloatFn::Atan, true, false, None),
         (FloatFn::Atan, false, true, Some(A::OperandSign)),
-        (FloatFn::FastAsinh, true, true, Some(A::Canonical)),
+        (FloatFn::Asinh, true, true, Some(A::Canonical)),
         (FloatFn::Asinh, true, false, None),
         (FloatFn::Asinh, false, true, Some(A::OperandSign)),
         (FloatFn::Atanh, false, true, Some(A::OperandSign)),
@@ -3052,7 +3480,7 @@ fn nan_answers_follow_the_measured_flag_states() {
         (FloatFn::Atan2, false, true, Some(A::Canonical)),
         (FloatFn::Pow, false, false, Some(A::BaseToExponentOne)),
         (FloatFn::Pow, false, true, None),
-        (FloatFn::FastSin, true, true, None),
+        (FloatFn::Sin, true, true, None),
         (FloatFn::Sign, false, false, None),
         (FloatFn::SinPi, false, false, Some(A::Canonical)),
         (FloatFn::Rsqrt, true, true, Some(A::Canonical)),
@@ -3066,7 +3494,7 @@ fn nan_answers_follow_the_measured_flag_states() {
             "{op:?} fast {fast} flagged {flagged}"
         );
         // The function a call selects (`refine_float`) answers as the call was measured, so a
-        // `fast_` refinement of its own (the `FastTan`, `FastAsin`, ...) keeps the answer.
+        // `fast_` refinement of its own (`FastExp`, `FastRsqrt`, ...) keeps the answer.
         let all = FastMath::ALL
             .iter()
             .fold(FastMath::NONE, |every, (flag, _)| every.union(*flag));
@@ -3091,12 +3519,14 @@ fn nan_answers_follow_the_measured_flag_states() {
 }
 
 /// `powr(x, y)` is a NaN where MSL's `exp2(y * log2(x))` is a NaN for operands that are not: `x <
-/// 0` (`-0` is not), `y = ±0` with `x = ±0` or `+inf`, and `y = ±inf` with `x = 1`, each by the
-/// device's comparisons (the interpreter reads an `f32` denormal as a value, where Metal reads a
-/// zero); every other lane keeps the device's result, which the kernel's third input stands for,
-/// except that `fast::powr` answers IEEE's value where `y · log2(x)` is infinite
-/// (`math::infinite_product`'s rule, on the same classification of the operands). `half`'s NaN
-/// lanes are the same rule's (`nan_half`, `nan_half_fast`, every lane, class K).
+/// 0` (`-0` is not), `y = ±0` with `x = ±0` or `+inf`, and `y = ±inf` with `x = 1`; precise `powr`
+/// also at `x = 1` with a NaN `y` and at a NaN `x` with `y = ±0`, which C's `pow` answers 1; each by
+/// the device's comparisons (the interpreter reads an `f32` denormal as a value, where Metal reads a
+/// zero). Precise `powr` is `+inf` at `x = ±0` with `y < 0`, where `Pow` is poison. Every other lane
+/// keeps the device's result, which the kernel's third input stands for, except that `fast::powr`
+/// answers IEEE's value where `y · log2(x)` is infinite (`math::infinite_product`'s rule, on the
+/// same classification of the operands). `half`'s NaN lanes are the same rule's (`nan_half`,
+/// `nan_half_fast`, every lane, class K).
 #[test]
 fn powr_answers_c99_nan_at_its_special_operands() {
     // The answer where `y · log2(x)` is infinite (`log2(x)` read as `-inf` at a zero), for
@@ -3142,11 +3572,15 @@ fn powr_answers_c99_nan_at_its_special_operands() {
                 let (x, y) = (f16_to_f64(arg(c, 0) as u16), f16_to_f64(arg(c, 1) as u16));
                 let nan = x < 0.0
                     || (y == 0.0 && (x == 0.0 || x == f64::INFINITY))
-                    || (y.is_infinite() && x == 1.0);
+                    || (y.is_infinite() && x == 1.0)
+                    || (!fast && ((x == 1.0 && y.is_nan()) || (x.is_nan() && y == 0.0)));
                 if nan {
                     return Some(vec![0x7E00]);
                 }
                 let y_negative = arg(c, 1) & 0x8000 != 0;
+                if x == 0.0 && y < 0.0 {
+                    return Some(vec![0x7C00]);
+                }
                 Some(vec![match infinite(x, y, y_negative) {
                     Some(v) if fast && !x.is_nan() && !y.is_nan() => {
                         if v == 0.0 {
@@ -3208,11 +3642,15 @@ fn powr_answers_c99_nan_at_its_special_operands() {
                 let (x, y) = (f32v(arg(c, 0)), f32v(arg(c, 1)));
                 let nan = x < 0.0
                     || (y == 0.0 && (x == 0.0 || x == f32::INFINITY))
-                    || (y.is_infinite() && x == 1.0);
+                    || (y.is_infinite() && x == 1.0)
+                    || (!fast && ((x == 1.0 && y.is_nan()) || (x.is_nan() && y == 0.0)));
                 if nan {
                     return Some(vec![0x7FC0_0000]);
                 }
                 let y_negative = arg(c, 1) & 0x8000_0000 != 0;
+                if x == 0.0 && y < 0.0 {
+                    return Some(vec![0x7F80_0000]);
+                }
                 let product = infinite(f64::from(x), f64::from(y), y_negative);
                 Some(vec![match product {
                     Some(v) if fast && !x.is_nan() && !y.is_nan() => {
@@ -3503,16 +3941,14 @@ fn pi_scaled_functions_stay_within_their_word_estimate() {
 }
 
 /// The function a call computes follows its `air` symbol's `fast_` variant, never a name: on
-/// `float`, `fast_tanh` is the fast-math formula, `fast_fract` is unbounded, `fast_fmedian3`
-/// records the device's pick of two NaNs, `fast_pow` the canonical NaN for a NaN base to the
-/// exponent one, `fast_atan2` is the turned `atan` of the quotient, `fast_sin` and `fast_cos` flush
-/// past the last evaluated quadrant, `fast_sqrt` is the device's `Sqrt`, and `fast_exp`,
-/// `fast_log`, and `fast_powr` are Metal's formulas; a narrow `fast_` call and the precise ones
-/// keep the precise function. The fast-math flags change only `fast_atan2`'s quotient beyond
-/// `2^126` (a call with every flag divides there, any other call flushes the reciprocal) and the
-/// infinities of `fast_asinh` (a call with every flag answers a NaN; any other call is the precise
-/// `asinh`), and `llvm.minnum` and `llvm.maxnum` on `float`, which with every flag are Metal's
-/// `fmin` and `fmax`.
+/// `float`, `fast_fract` is unbounded, `fast_pow` the canonical NaN for a NaN base to the exponent
+/// one, `fast_atan2` is the turned `atan` of the quotient, `fast_sqrt` is the device's `Sqrt`, and
+/// `fast_exp`, `fast_log`, and `fast_powr` are Metal's formulas; the functions the device answers
+/// by one instruction or its picks in both modes, a narrow `fast_` call and the precise ones keep
+/// the precise function. The fast-math flags change only `fast_atan2`'s quotient beyond `2^126` (a
+/// call with every flag divides there, any other call flushes the reciprocal), `sign`, which is
+/// the device's instruction alone where the call carries `nnan`, and `llvm.minnum` and
+/// `llvm.maxnum` on `float`, which with every flag are Metal's `fmin` and `fmax`.
 #[test]
 fn fast_variants_refine_float_functions() {
     use crate::air::ir::FastMath;
@@ -3525,28 +3961,11 @@ fn fast_variants_refine_float_functions() {
     let f32_ = float(32);
     for fmf in [FastMath::NONE, some, every] {
         for (op, fast) in [
-            (FloatFn::Tanh, FloatFn::FastTanh),
-            (
-                FloatFn::Asinh,
-                if fmf == every {
-                    FloatFn::FastAsinh
-                } else {
-                    FloatFn::Asinh
-                },
-            ),
             (FloatFn::Fract, FloatFn::FastFract),
-            (FloatFn::Median3, FloatFn::FastMedian3),
             (FloatFn::Pow, FloatFn::FastPow),
-            (FloatFn::Sin, FloatFn::FastSin),
-            (FloatFn::Cos, FloatFn::FastCos),
-            (FloatFn::Tan, FloatFn::FastTan),
-            (FloatFn::Asin, FloatFn::FastAsin),
-            (FloatFn::Acos, FloatFn::FastAcos),
-            (FloatFn::Atan, FloatFn::FastAtan),
             (FloatFn::Sqrt, FloatFn::FastSqrt),
             (FloatFn::Exp, FloatFn::FastExp),
             (FloatFn::Log, FloatFn::FastLog),
-            (FloatFn::Log2, FloatFn::FastLog2),
             (FloatFn::Powr, FloatFn::FastPowr),
             (
                 FloatFn::Atan2,
@@ -3565,7 +3984,34 @@ fn fast_variants_refine_float_functions() {
             assert_eq!(refine(op, false, fmf, float(16)), op);
             assert_eq!(refine(op, true, fmf, bfloat()), op);
         }
-        for op in [FloatFn::Sign, FloatFn::Saturate] {
+        // `sign` is the instruction alone where the call's `nnan` rules a NaN out, and Metal's
+        // `+0` of a NaN around it elsewhere.
+        for f in [f32_, float(16), bfloat(), vec(f32_, 3), vec(float(16), 4)] {
+            let sign = if fmf == FastMath::NONE {
+                FloatFn::Sign
+            } else {
+                FloatFn::FastSign
+            };
+            assert_eq!(refine(FloatFn::Sign, false, fmf, f), sign, "{f:?}");
+        }
+        // Each of these is one function in both modes.
+        for op in [
+            FloatFn::Saturate,
+            FloatFn::Median3,
+            FloatFn::Sin,
+            FloatFn::Cos,
+            FloatFn::Tan,
+            FloatFn::Asin,
+            FloatFn::Acos,
+            FloatFn::Atan,
+            FloatFn::Sinh,
+            FloatFn::Cosh,
+            FloatFn::Tanh,
+            FloatFn::Asinh,
+            FloatFn::Acosh,
+            FloatFn::Atanh,
+            FloatFn::Log2,
+        ] {
             assert_eq!(refine(op, true, fmf, f32_), op);
         }
         // `llvm.minnum` and `llvm.maxnum` (never `fast_`), Metal's fast-math `a < b ? a : b` and
@@ -3580,11 +4026,10 @@ fn fast_variants_refine_float_functions() {
             assert_eq!(refine(op, false, fmf, bfloat()), op);
         }
     }
-    // The fast `tanh`, `tan` and `atanh` are the device's instructions, which divide by nothing.
-    for op in [FloatFn::FastTanh, FloatFn::FastTan, FloatFn::FastAtanh] {
+    // `tanh`, `tan` and `atanh` are the device's instructions, which divide by nothing.
+    for op in [FloatFn::Tanh, FloatFn::Tan, FloatFn::Atanh] {
         assert!(!op.divides(), "{op:?}");
     }
-    assert!(!FloatFn::Tanh.divides());
     for by_reciprocal in [false, true] {
         assert!(FloatFn::FastAtan2 { by_reciprocal }.divides());
     }
@@ -3592,7 +4037,7 @@ fn fast_variants_refine_float_functions() {
 }
 
 /// The transcendental and device-precision functions build and pass L3 (the interpreter does not
-/// model them), `fast::tanh` among them; `ldexp` and `dot` run: part `part` of `of`
+/// model them); `ldexp` and `dot` run: part `part` of `of`
 /// of the checks.
 fn device_precision_float_functions(part: usize, of: usize) {
     let device = [
@@ -3605,26 +4050,17 @@ fn device_precision_float_functions(part: usize, of: usize) {
         FloatFn::Log,
         FloatFn::FastLog,
         FloatFn::Log2,
-        FloatFn::FastLog2,
         FloatFn::Log10,
         FloatFn::Sin,
         FloatFn::Cos,
-        FloatFn::FastSin,
-        FloatFn::FastCos,
         FloatFn::Tan,
-        FloatFn::FastTan,
         FloatFn::Asin,
-        FloatFn::FastAsin,
         FloatFn::Acos,
-        FloatFn::FastAcos,
         FloatFn::Atan,
-        FloatFn::FastAtan,
         FloatFn::Sinh,
         FloatFn::Cosh,
         FloatFn::Tanh,
-        FloatFn::FastTanh,
         FloatFn::Asinh,
-        FloatFn::FastAsinh,
         FloatFn::Acosh,
         FloatFn::Atanh,
         FloatFn::SinPi,
@@ -4211,6 +4647,7 @@ mod convert_suffix;
 mod divide;
 mod fast;
 mod fused;
+mod interleave;
 mod libm;
 mod narrow;
 mod pack;
@@ -4338,8 +4775,8 @@ fn float_to_bool_convert_is_metals_reading() {
 #[test]
 fn the_minimum_and_maximum_family_takes_the_device_instructions() {
     // SPIR-V `OpExtInst`, `OpIsNan`; GLSL.std.450 `NMin`, `NMax`, `NClamp`.
-    const OP_EXT_INST: u32 = 12;
-    const OP_IS_NAN: u32 = 156;
+    const OP_EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
+    const OP_IS_NAN: u32 = crate::spv::Op::IsNan as u32;
     const DEVICE: [u32; 3] = [79, 80, 81];
     let counts = |op: FloatFn, f: Form| -> (usize, usize) {
         let m = kernel(&vec![f; op.arity()], f, &|fb, a| {
@@ -4348,16 +4785,14 @@ fn the_minimum_and_maximum_family_takes_the_device_instructions() {
         .expect("kernel");
         let words = crate::spirv::serialize::serialize(m).expect("words").words;
         let (mut ext, mut nan) = (0, 0);
-        let mut i = 5;
-        while i < words.len() {
-            let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-            if code == OP_EXT_INST && words.get(i + 4).is_some_and(|g| DEVICE.contains(g)) {
+        for inst in spirv_insts(&words) {
+            let code = inst[0] & 0xFFFF;
+            if code == OP_EXT_INST && inst.get(4).is_some_and(|g| DEVICE.contains(g)) {
                 ext += 1;
             }
             if code == OP_IS_NAN {
                 nan += 1;
             }
-            i += n.max(1);
         }
         (ext, nan)
     };

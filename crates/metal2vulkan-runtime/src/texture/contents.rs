@@ -30,7 +30,7 @@
 use super::*;
 use crate::copy_out::regions;
 use crate::error::{TextureContentsCause, TextureContentsDiffers};
-use crate::own::{sample_write, DrawKey, SampleRun};
+use crate::own::{sample_write, units_format, DrawKey, SampleRun};
 use metal2vulkan::pipeline::{OwnKernel, SampleAspect, SampleBytes, TexelBytes};
 
 /// The version of the form: another where the pieces' cut or order, or what a word of the form
@@ -214,11 +214,7 @@ fn sample_aspect(format: vk::Format, unit: CopyUnit) -> Option<SampleAspect> {
 /// the texel's bytes, else the image's.
 fn passing_view(format: vk::Format, aspect: SampleAspect) -> vk::Format {
     match aspect {
-        SampleAspect::Color(TexelBytes::One) => vk::Format::R8_UINT,
-        SampleAspect::Color(TexelBytes::Two) => vk::Format::R16_UINT,
-        SampleAspect::Color(TexelBytes::Four) => vk::Format::R32_UINT,
-        SampleAspect::Color(TexelBytes::Eight) => vk::Format::R32G32_UINT,
-        SampleAspect::Color(TexelBytes::Sixteen) => vk::Format::R32G32B32A32_UINT,
+        SampleAspect::Color(texel) => units_format(texel).1,
         _ => format,
     }
 }
@@ -278,7 +274,8 @@ impl TextureInner {
     fn holds_nothing(&self) -> bool {
         let owed = (self.named.as_ref())
             .and_then(|named| named.owed.as_ref())
-            .is_some_and(|owed| owed.load(Ordering::Relaxed));
+            .is_some_and(|owed| owed.load(Ordering::Relaxed))
+            || (self.fed.as_ref()).is_some_and(|fed| fed.owes());
         self.descriptor.storage_mode == StorageMode::Memoryless
             || owed
             || self.placement().is_some_and(|place| place.owes_move())
@@ -379,7 +376,9 @@ impl TextureInner {
     /// What a sample of `unit` of its image of `format` is, where the device makes the images its
     /// samples pass through, out of the texture and into it, at the texture's samples.
     ///
-    /// Err: [`Limit::TextureContentsSamples`] where it does not.
+    /// Err: [`Limit::TextureContentsSamples`] where it does not, and for a stencil where the
+    /// driver-bug row `DriverBug::MultisampleStencilCopy` applies
+    /// (`Core::has_bug`), as the copy between the two images is wrong there.
     fn passing_samples(&self, image: &Image, unit: CopyUnit) -> Result<SampleAspect, Error> {
         let sample_count = self.descriptor.sample_count;
         let refused = |counts: vk::SampleCountFlags| {
@@ -390,6 +389,12 @@ impl TextureInner {
         };
         let aspect = sample_aspect(image.format, unit)
             .ok_or_else(|| refused(vk::SampleCountFlags::empty()))?;
+        let row = self
+            .core
+            .has_bug(crate::floor::DriverBug::MultisampleStencilCopy);
+        if row && aspect == SampleAspect::Stencil {
+            return Err(refused(vk::SampleCountFlags::empty()));
+        }
         let counts = [false, true]
             .map(|import| {
                 let plan = Plan::passing(image, aspect, import, sample_count);
@@ -482,7 +487,7 @@ impl TextureInner {
                 let copies = (piece.parts.iter())
                     .filter(|part| part.plane == plane)
                     .map(|part| {
-                        let copy = part.copy.buffer_image_copy(offset + part.staged, 0, 0);
+                        let copy = part.copy.buffer_image_copy(offset + part.staged);
                         (part.copy.unit, copy)
                     });
                 if import {
@@ -553,7 +558,7 @@ impl TextureInner {
         // SAFETY: the device is live, and its image format query makes the plan's image over the
         // shape at the texture's samples (`passing_samples`).
         let made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
-        let (image, backing, bytes, made_usage, ..) = made.map_err(|unmade| unmade.error(&d))?;
+        let (image, backing, bytes, usage, ..) = made.map_err(|unmade| unmade.error(&d))?;
         core.counters.rise(Gauge::Textures);
         let mut passing = Image {
             core: Arc::clone(core),
@@ -563,26 +568,27 @@ impl TextureInner {
             sampled: None,
             storage: None,
             home: vk::ImageLayout::GENERAL,
+            positions: false,
             attachment_reads: false,
             shadowing: None,
             shadow: false,
             resolving: None,
             aspects: held.aspects,
             format: plan.format,
-            usage: plan.usage,
+            usage,
             view_formats: plan.view_formats,
-            made_usage,
             cube: false,
             stand_ins: None,
+            depth_resolved: OnceLock::new(),
             first: vk::ImageLayout::UNDEFINED,
             homed: AtomicBool::new(false),
             released: Mutex::new(None),
             waiting: AtomicBool::new(false),
+            depth_zeros: AtomicU8::new(0),
             zero: None,
             imported: None,
             drawable: None,
             plane: None,
-            copied_over: false,
             _under: None,
         };
         let aspects = match import {
@@ -667,7 +673,7 @@ fn every_slice(
 }
 
 /// The barrier that makes what the copies wrote the host's to read.
-fn to_host() -> vk::MemoryBarrier2<'static> {
+pub(super) fn to_host() -> vk::MemoryBarrier2<'static> {
     use vk::AccessFlags2 as Access;
     use vk::PipelineStageFlags2 as Stage;
     between(
@@ -694,7 +700,7 @@ impl Plan {
     /// format, with `samples`; and where the runtime's own work reads or renders it in another
     /// ([`passing_view`]), listing that one, which may alone take the image's usage. It has no
     /// view of its own.
-    fn passing(held: &Image, aspect: SampleAspect, import: bool, samples: u32) -> Plan {
+    pub(super) fn passing(held: &Image, aspect: SampleAspect, import: bool, samples: u32) -> Plan {
         let usage = passing_usage(aspect, import);
         let view = passing_view(held.format, aspect);
         let viewed = view != held.format;
@@ -703,7 +709,7 @@ impl Plan {
             usage,
             samples: vk::SampleCountFlags::from_raw(samples),
             sampled: None,
-            natural: vk::ComponentMapping::default(),
+            natural: ComponentMapping::IDENTITY,
             swizzled: false,
             read: false,
             storage: false,
@@ -712,6 +718,7 @@ impl Plan {
             home: vk::ImageLayout::GENERAL,
             extended: viewed,
             attachment_word: None,
+            positions: false,
             attachment_reads: false,
             aspects: held.aspects,
             unit: None,
@@ -735,7 +742,7 @@ impl Plan {
     }
 
     /// What the device makes of the images of a plan of [`passing`](Self::passing)'s.
-    fn passing_properties(&self, core: &Core) -> Option<vk::ImageFormatProperties> {
+    pub(super) fn passing_properties(&self, core: &Core) -> Option<vk::ImageFormatProperties> {
         let mutable = match self.extended {
             true => vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
             false => vk::ImageCreateFlags::empty(),
@@ -848,7 +855,7 @@ impl Texture {
     /// code above it, which is the same -1, and an `RGB9E5Float` word as the one of the same colour
     /// with the larger mantissas. A shader reads the same values of either.
     ///
-    /// Err: [`Refusal::InScheduledHandler`] in a scheduled handler; as [`Texture::contents_info`];
+    /// Err: as [`Texture::contents_info`];
     /// [`Refusal::ContentsInFlight`]; [`Refusal::TextureContentsPiece`] for a piece the
     /// contents do not have, or one longer than `into`; [`Limit::MemoryAllocations`] and
     /// [`Error::Vulkan`] where the memory, an image or a pipeline of the runtime's own cannot be
@@ -896,7 +903,7 @@ impl Texture {
             // their writes are visible to the host, and no other call takes it while this one
             // reads it; the piece's runs lie in `into` (`named_piece`).
             unsafe { crate::readback::texels(stage.host.get().as_ptr(), into, taken.runs()) };
-            core.counters.copied(taken.len);
+            core.counters.count_by(Metric::BytesStaged, taken.len);
         }
         core.work.unread(&stage);
         waited.map(|()| taken.len)
@@ -978,19 +985,24 @@ impl Texture {
             }
             Some(aspect) => self.import_samples(given, aspect, fill)?,
         }
-        core.counters.copied(given.len);
+        core.counters.count_by(Metric::BytesStaged, given.len);
         let value = core.work.flush();
         core.done.wait(core, value)?;
         // What it holds is not its buffer's: no fill is owed over it.
         if let Some(owed) = (inner.named.as_ref()).and_then(|named| named.owed.as_ref()) {
             owed.store(false, Ordering::Relaxed);
         }
+        if let Some(fed) = &inner.fed {
+            fed.set(None, true);
+        }
         Ok(())
     }
 
     /// No Metal counterpart: the restore of a texture whose [`Texture::contents_info`] answered
     /// `None`, made again: it holds nothing, and answers `None` again until it is used. A tiled
-    /// texture owes a fill from its buffer, as it does from its making; a heap's texture's texels
+    /// texture owes a fill from its buffer, as it does from its making, and one made with its bytes
+    /// to come ([`Device::new_tiled_texture`](crate::Device::new_tiled_texture)) needs them
+    /// named, as it does from its making; a heap's texture's texels
     /// are undefined until it is written, as after another resource's write over its bytes; of any
     /// other texture the call does nothing. Nothing is submitted and no byte is written.
     ///
@@ -999,12 +1011,16 @@ impl Texture {
     /// texels no write defined, and a later import of them would write over the buffer.
     ///
     /// Err: as [`Texture::import_contents`]'s of the texture and of the moment:
-    /// [`Refusal::InScheduledHandler`], [`Refusal::NoTextureContents`] (but of a Memoryless
+    /// [`Refusal::NoTextureContents`] (but of a Memoryless
     /// texture, which holds nothing), [`Refusal::ContentsInFlight`].
     pub fn import_nothing(&self) -> Result<(), Error> {
         self.contents_call()?;
         if let Some(place) = self.inner.placement() {
             place.overwritten();
+        }
+        if let Some(fed) = &self.inner.fed {
+            fed.set(None, false);
+            return Ok(());
         }
         self.did_modify_data()
     }
@@ -1019,7 +1035,6 @@ impl Texture {
 
     /// The checks an export and an import share, before what the piece is.
     fn contents_call(&self) -> Result<(), Error> {
-        crate::command::not_in_scheduled_handler()?;
         self.savable()?;
         match self.inner.core.pool.in_flight() {
             0 => Ok(()),

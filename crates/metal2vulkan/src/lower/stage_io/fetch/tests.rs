@@ -13,7 +13,7 @@ use super::*;
 use crate::lower::access::psb;
 use crate::lower::arith::legal::{f16_to_f64, f64_to_f16};
 use crate::memory::views;
-use crate::pipeline::sym::{ResourceKind, ResourceSlot};
+use crate::pipeline::testing::buffer_slot;
 use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::interp::{self, Buffer, Config, Resources};
 use crate::spirv::ir::{ExecMode, ExecModel, Type, TypedModule};
@@ -34,14 +34,6 @@ enum Elem {
 const DATA: u64 = 0x2000_0000;
 const ZERO: u64 = 0x3000_0000;
 
-fn kslot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
 /// A compute module fetching `encoding` into `form`, checked, from the data at [`DATA`] bound at
 /// the bind offset of buffer 1's parameters (`index`, `base`, `stride`, bind offset, the data's
 /// length), writing each lane's bits to buffer 2.
@@ -58,13 +50,13 @@ fn module_from(
     offset: u32,
 ) -> TypedModule {
     let mut mb = ModuleBuilder::new();
-    let params = views::declare_at(&mut mb, kslot(1)).expect("params");
-    let out = views::declare_at(&mut mb, kslot(2)).expect("out");
+    let params = views::declare_at(&mut mb, buffer_slot(1)).expect("params");
+    let out = views::declare_at(&mut mb, buffer_slot(2)).expect("out");
     let void = mb.ty(Type::Void).expect("void");
     let mut f = mb.function(void).expect("function");
     let fb = &mut f;
     let p = |fb: &mut FunctionBuilder<'_>, i: u32| -> SValue {
-        let w = k32(fb, i).expect("k");
+        let w = fb.u32_value(i).expect("k");
         views::read_word(fb, params, w).expect("param")
     };
     let (index, base, stride, bind) = (p(fb, 0), p(fb, 1), p(fb, 2), p(fb, 3));
@@ -109,7 +101,7 @@ fn module_from(
     let read = SourceRead {
         mem: pulled::SourceMem(mem),
         off: read.off,
-        inb: read.inb,
+        inb: None,
     };
     let v = fetch_from(fb, read, encoding, form).expect("fetch");
     let u32_ = ops::ty(fb, u32_scalar()).expect("u32");
@@ -124,7 +116,7 @@ fn module_from(
         } else {
             x
         };
-        let w = k32(fb, i).expect("k");
+        let w = fb.u32_value(i).expect("k");
         let ptr = views::word_ptr(fb, out, w).expect("ptr");
         fb.store(ptr, x, MemAccess::default()).expect("store");
     }
@@ -150,14 +142,14 @@ fn run(m: &TypedModule, data: &[u8], params: [u32; 4], lanes: u8) -> Vec<u32> {
             bytes: data.to_vec(),
         },
         Buffer {
-            slot: Some(kslot(1)),
+            slot: Some(buffer_slot(1)),
             address: None,
             bytes: (params.iter().chain([&length]))
                 .flat_map(|w| w.to_le_bytes())
                 .collect(),
         },
         Buffer {
-            slot: Some(kslot(2)),
+            slot: Some(buffer_slot(2)),
             address: None,
             bytes: vec![0; 16],
         },
@@ -309,14 +301,25 @@ fn a_half_parameter_rounds_float_formats() {
 /// `half` parameter rounds it to nearest even, 65520 and above to infinity. The rows are Metal's
 /// measured ones on an M4 (row `r`'s component `c` the width's value `(r + 3 c) %
 /// 8`; 65519 read as 65504, 65520 and 65535 as infinity, 2051 as 2052), through a view, contained
-/// or not. A 32-bit integer format into a float parameter is an invalid descriptor, as Metal
-/// refuses its pipeline.
+/// or not. A 32-bit format's value converts the same way, which is our reading of a cast that
+/// Apple's documentation takes and Metal on an M3 Max refuses.
 #[test]
 fn integer_formats_read_into_float_parameters_take_their_values() {
     let u8s = [0i64, 1, 2, 127, 128, 200, 254, 255];
     let i8s = [0i64, 1, -1, 127, -128, -2, 100, -100];
     let u16s = [0i64, 1, 2049, 2051, 65504, 65519, 65520, 65535];
     let i16s = [0i64, -1, 32767, -32768, 2049, -2051, 1000, -1000];
+    let u32s = [0i64, 1, 65520, 1 << 24, 2051, 0x8000_0000, 0xffff_ff00, 255];
+    let i32s = [
+        0i64,
+        -1,
+        i64::from(i32::MIN),
+        65519,
+        -2051,
+        1 << 24,
+        -65536,
+        7,
+    ];
     let mut converted = 0;
     for &format in VertexFormat::ALL {
         let Ok(
@@ -331,16 +334,6 @@ fn integer_formats_read_into_float_parameters_take_their_values() {
             continue;
         };
         assert_eq!(class_match(e, false, 3), Ok(ClassMatch::Same), "{format:?}");
-        if bits == 32 {
-            assert_eq!(
-                class_match(e, true, 3),
-                Err(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
-                    attribute: 3
-                })),
-                "{format:?}"
-            );
-            continue;
-        }
         assert_eq!(
             class_match(e, true, 3),
             Ok(ClassMatch::IntToFloat),
@@ -350,8 +343,10 @@ fn integer_formats_read_into_float_parameters_take_their_values() {
         let values = match (bits, signed) {
             (8, false) => u8s,
             (8, true) => i8s,
-            (_, false) => u16s,
-            (_, true) => i16s,
+            (16, false) => u16s,
+            (16, true) => i16s,
+            (_, false) => u32s,
+            (_, true) => i32s,
         };
         let width = usize::from(bits / 8);
         let stride = width * usize::from(count);
@@ -375,7 +370,7 @@ fn integer_formats_read_into_float_parameters_take_their_values() {
             }
         }
     }
-    assert_eq!(converted, 16);
+    assert_eq!(converted, 24);
     // Metal's half answers, exactly.
     let e = encoding(VertexFormat::UShort4).expect("encoding");
     let data: Vec<u8> = [65519u16, 65520, 2051, 2049]
@@ -852,12 +847,12 @@ fn a_narrow_floats_widening_carries_the_fields_nan_bits() {
     assert!(widens(&got, &want), "FloatRG11B10 into float4: {got:x?}");
 }
 
-/// A float-class format (float, half, normalized, packed) read into an integer attribute is not a
-/// conversion whose Metal meaning is established: refused naming its cause, `AttributeClass`, for
-/// every such format; into a float attribute it is the format's own class.
+/// A float-class format (float, half, normalized, packed) read into an integer attribute is an
+/// invalid descriptor naming the attribute, as Metal refuses its pipeline; into a float attribute it
+/// is the format's own class.
 #[test]
-fn a_float_class_format_into_an_integer_attribute_names_its_cause() {
-    let refused: Error = Unsupported::stage_io(StageIoCause::AttributeClass).into();
+fn a_float_class_format_into_an_integer_attribute_is_an_invalid_descriptor() {
+    let refused = Error::InvalidDescriptor(DescriptorError::VertexAttribute { attribute: 3 });
     let mut checked = 0;
     for &format in VertexFormat::ALL {
         let Ok(e) = encoding(format) else {

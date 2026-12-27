@@ -1,34 +1,32 @@
 //! Every cause of an arith refusal of an aggregate that holds a pointer, reached.
 //!
 //! `Feature::Lowering(LowerFamily::Arith)` refuses an aggregate that holds a pointer wherever no
-//! insertion, extraction, constant or member-wise phi supplies it, and each refusal names the
+//! insertion, extraction or constant supplies it, and each refusal names the
 //! instruction that supplies the aggregate (`Unsupported::cause`, `ArithCause`). One kernel of our
 //! own per supplier, in LLVM text below, over two sampled textures `t0` and `t1`, the output `out`
 //! and a constant buffer `raw` of no layout, each reading the texture of a pack
 //! `{ ptr addrspace(1), i32 }` and compiled for moltenvk-m3:
 //!
-//! - `k_select`: a `select` of two packs, refused at the `select`;
-//! - `k_select_late`: the same `select` in a block laid out after the extraction that reads it,
-//!   which names the same cause whichever of the two the selection meets first;
 //! - `k_load`: a pack loaded from `raw`, refused at the load;
 //! - `k_load_wide`: a pack loaded through a pointer loaded from `raw` (a wide pointer, which the
 //!   dynamic access takes), refused at the same leaf;
 //! - `k_freeze`: a `freeze` of a pack, another instruction, refused at the `freeze`;
-//! - `k_phi_select` and `k_phi_load`: a member-wise phi of a pack built in the entry and a pack a
-//!   `select` (or a load from `raw`) makes in a block laid out after the phi's, so the selection
-//!   meets the phi first: the phi has no composite type, and its refusal names the supplier its
-//!   planning met;
-//! - `k_phi_late`: `k_phi_select`'s phi, with the extraction that reads it in a block laid out
-//!   before the phi's, so the selection meets the extraction first.
+//! - `k_phi_load`: a phi of a pack loaded in the entry from `raw` and one loaded there in a block
+//!   laid out after the phi's, refused at a load.
 //!
-//! A parameter that is such an aggregate has no input: no IR is known to reach it (`UNREACHED`).
+//! A `select` or phi of packs is one of each member the program reads (`canon::members`), and
+//! compiles: in the extraction's block (`k_select`), in one laid out after it (`k_select_late`), as
+//! a phi's incoming pack in a block laid out after the phi's (`k_phi_select`), with the extraction
+//! laid out before it (`k_phi_late`), and of packs with an array of 256 numbers beside the texture
+//! (`k_select_large`). So no such `select` or phi is met by lowering, and a parameter that is such
+//! an aggregate has no input either: no IR is known to reach them (`UNREACHED`).
 //! Each outcome is printed before any is judged, so one run names every cause.
 //!
-//! `llvm-as` assembles the module; without it the test skips visibly. No GPU is used.
+//! No GPU is used.
 
 use crate::device::profile::DeviceProfile;
 use crate::error::{Error, Feature, LowerFamily, Needs};
-use crate::pipeline::testing::{compile, llvm_assemble_text, profile, AssembleError};
+use crate::pipeline::testing::{compile, llvm_assemble_text, profile};
 
 /// A read of texture `%t` at `(gid, 0)` into `out[0]`, then `ret`.
 const READ: &str = "  %rs = call ptr addrspace(2) @air.get_read_sampler()
@@ -102,11 +100,21 @@ join:
   br label %join
 }
 
+define void @k_select_large(ptr addrspace(1) %t0, ptr addrspace(1) %t1, ptr addrspace(1) %out, i32 %gid, ptr addrspace(2) %raw) {
+  %odd = trunc i32 %gid to i1
+  %a = insertvalue { ptr addrspace(1), [256 x i32] } poison, ptr addrspace(1) %t0, 0
+  %b = insertvalue { ptr addrspace(1), [256 x i32] } poison, ptr addrspace(1) %t1, 0
+  %pp = select i1 %odd, { ptr addrspace(1), [256 x i32] } %a, { ptr addrspace(1), [256 x i32] } %b
+  %t = extractvalue { ptr addrspace(1), [256 x i32] } %pp, 0
+{read}}
+
 define void @k_phi_load(ptr addrspace(1) %t0, ptr addrspace(1) %t1, ptr addrspace(1) %out, i32 %gid, ptr addrspace(2) %raw) {
 entry:
-{entry}  br i1 %odd, label %make, label %join
+  %odd = trunc i32 %gid to i1
+  %first = load { ptr addrspace(1), i32 }, ptr addrspace(2) %raw, align 8
+  br i1 %odd, label %make, label %join
 join:
-  %m = phi { ptr addrspace(1), i32 } [ %pl, %make ], [ %a, %entry ]
+  %m = phi { ptr addrspace(1), i32 } [ %pl, %make ], [ %first, %entry ]
   %t = extractvalue { ptr addrspace(1), i32 } %m, 0
 {read}make:
   %pl = load { ptr addrspace(1), i32 }, ptr addrspace(2) %raw, align 8
@@ -131,7 +139,7 @@ make:
 declare ptr addrspace(2) @air.get_read_sampler()
 declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
 
-!air.kernel = !{!0, !1, !2, !3, !13, !14, !15, !16}
+!air.kernel = !{!0, !1, !2, !3, !13, !14, !15, !16, !18}
 !air.version = !{!9}
 !air.language_version = !{!10}
 !0 = !{ptr @k_select, !4, !5}
@@ -151,15 +159,22 @@ declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr add
 !14 = !{ptr @k_phi_select, !4, !5}
 !15 = !{ptr @k_phi_load, !4, !5}
 !16 = !{ptr @k_phi_late, !4, !5}
+!18 = !{ptr @k_select_large, !4, !5}
 "#;
 
 /// The causes no IR is known to reach, each with why it has no input. An input that reaches one
 /// belongs among the inputs below, and the cause leaves this list.
-const UNREACHED: [(&str, &str); 1] = [(
-    "PointerAggregateParameter",
-    "no IR known to reach it: an entry's parameters are the pointers, scalars and vectors its \
-     ABI binds",
-)];
+const UNREACHED: [(&str, &str); 2] = [
+    (
+        "PointerAggregateParameter",
+        "no IR known to reach it: an entry's parameters are the pointers, scalars and vectors its \
+         ABI binds",
+    ),
+    (
+        "PointerAggregateSelect",
+        "no IR known to reach it: canonicalization makes a `select` or phi of each member",
+    ),
+];
 
 /// Each supplier's kernel is refused as `Lowering(Arith)`, not implemented, at an instruction,
 /// naming the instruction that supplies the aggregate, and no kernel names a cause of
@@ -170,26 +185,15 @@ fn each_pointer_aggregate_refusal_names_its_supplier() {
         .replace("{packs}", PACKS)
         .replace("{entry}", ENTRY)
         .replace("{read}", READ);
-    let bitcode = match llvm_assemble_text(&text) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(e) => panic!("llvm-as rejected the module: {e:?}"),
-    };
+    let bitcode = llvm_assemble_text(&text);
     let m3: DeviceProfile = profile("moltenvk-m3").expect("profile");
     let mut failed = Vec::new();
     let mut named = Vec::new();
     for (cause, entry) in [
-        ("PointerAggregateSelect", "k_select"),
-        ("PointerAggregateSelect", "k_select_late"),
         ("PointerAggregateLoad", "k_load"),
         ("PointerAggregateLoad", "k_load_wide"),
         ("PointerAggregateOther", "k_freeze"),
-        ("PointerAggregateSelect", "k_phi_select"),
         ("PointerAggregateLoad", "k_phi_load"),
-        ("PointerAggregateSelect", "k_phi_late"),
     ] {
         let line = match compile(&bitcode, entry, &m3) {
             Ok(_) => format!("{cause}: {entry}: compiled"),
@@ -223,6 +227,17 @@ fn each_pointer_aggregate_refusal_names_its_supplier() {
         let reached = format!("Some(Arith({cause}))");
         if named.contains(&reached) {
             failed.push(format!("{cause}: reached"));
+        }
+    }
+    for entry in [
+        "k_select",
+        "k_select_late",
+        "k_select_large",
+        "k_phi_select",
+        "k_phi_late",
+    ] {
+        if let Err(e) = compile(&bitcode, entry, &m3) {
+            failed.push(format!("{entry}: {e}"));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));

@@ -5,9 +5,10 @@
 //!
 //! Each row is one pass of one `RGBA32Uint` attachment, 8x8, cleared to zero and stored, and a
 //! control buffer of four words, `(1, 1, 1, 0)` from the host. A writer draw covers texel (7, 7)
-//! and stores its control words from the mesh stage or from the fragment stage; a barrier over
-//! buffers, or over the control buffer, from the writer's stage to the reader's follows; then a
-//! reader draw reads the words and draws with them.
+//! and stores its control words from the mesh stage; a barrier over buffers, or over the control
+//! buffer, from there to the reader's stage follows; then a reader draw reads the words and draws
+//! with them. No writer is a fragment function: Metal's validation takes no barrier after the
+//! fragment stage on an Apple GPU, whose answer to one says nothing of the order.
 //!
 //! What a row observes is typed, not printed: the attachment's whole 8x8 as bytes under a layout
 //! that reads them as 32-bit words, the texels drawn as a count, the control buffer's four words
@@ -15,20 +16,18 @@
 //! and the command buffer's status and error.
 //!
 //! The row whose reader is an indirect draw of an object function is a case of its own, so that a
-//! refusal at its draw — a refused call stops a run — cannot cost the other six rows their sites.
+//! refusal at its draw — a refused call stops a run — cannot cost the other rows their sites.
 //! **It is not refused on any device we have:** on MoltenVK 1.4.2 it draws Metal's words.
 //!
 //! Nothing here can fault a GPU: every grid is one or two threadgroups.
 
 use crate::case::{
     Abort, Case, Failure, Handle, Input, MeshFunctions, MeshStep, MetalSource, Side, SCOPE_BUFFERS,
-    STAGE_FRAGMENT, STAGE_MESH, STAGE_OBJECT, TARGET_TEXEL,
+    STAGE_MESH, STAGE_OBJECT, TARGET_TEXEL,
 };
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
-use crate::transcript::{
-    Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
-};
+use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 
 /// The owned fixture every row runs.
 const FIXTURE: &str = "mesh_barrier";
@@ -42,25 +41,8 @@ const CONTROL: [u32; 4] = [1, 1, 1, 0];
 /// The fragment function every pipeline of the fixture writes its attachment through.
 const FRAGMENT: &str = "mesh_barrier_fragment";
 
-/// The writer draw's stage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Writer {
-    /// `mesh_barrier_writer` stores the control words from its mesh function.
-    Mesh,
-    /// `mesh_barrier_fragment_writer` stores them from its fragment function, under
-    /// `mesh_barrier_cover`.
-    Fragment,
-}
-
-impl Writer {
-    /// The pipeline's mesh and fragment functions.
-    fn functions(self) -> (&'static str, &'static str) {
-        match self {
-            Writer::Mesh => ("mesh_barrier_writer", FRAGMENT),
-            Writer::Fragment => ("mesh_barrier_cover", "mesh_barrier_fragment_writer"),
-        }
-    }
-}
+/// The writer draw's mesh function, which stores the control words.
+const WRITER: &str = "mesh_barrier_writer";
 
 /// The reader draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,11 +77,10 @@ enum Barrier {
     Resources(u64, u64),
 }
 
-/// One row: the probe's name for it, the writer, the barrier and the reader.
+/// One row: its name, the barrier and the reader.
 #[derive(Clone, Copy, Debug)]
 struct Row {
     name: &'static str,
-    writer: Writer,
     barrier: Barrier,
     reader: Reader,
 }
@@ -108,47 +89,30 @@ struct Row {
 const ROWS: &[Row] = &[
     Row {
         name: "mesh-to-object",
-        writer: Writer::Mesh,
         barrier: Barrier::Scope(STAGE_MESH, STAGE_OBJECT),
         reader: Reader::Object,
     },
     Row {
-        name: "fragment-to-object",
-        writer: Writer::Fragment,
-        barrier: Barrier::Scope(STAGE_FRAGMENT, STAGE_OBJECT),
+        name: "mesh-to-object-resources",
+        barrier: Barrier::Resources(STAGE_MESH, STAGE_OBJECT),
         reader: Reader::Object,
-    },
-    Row {
-        name: "fragment-to-object-resources",
-        writer: Writer::Fragment,
-        barrier: Barrier::Resources(STAGE_FRAGMENT, STAGE_OBJECT),
-        reader: Reader::Object,
-    },
-    Row {
-        name: "fragment-to-mesh",
-        writer: Writer::Fragment,
-        barrier: Barrier::Scope(STAGE_FRAGMENT, STAGE_MESH),
-        reader: Reader::Grid,
     },
     Row {
         name: "mesh-to-mesh",
-        writer: Writer::Mesh,
         barrier: Barrier::Scope(STAGE_MESH, STAGE_MESH),
         reader: Reader::Grid,
     },
     Row {
-        name: "fragment-to-indirect",
-        writer: Writer::Fragment,
-        barrier: Barrier::Scope(STAGE_FRAGMENT, STAGE_OBJECT | STAGE_MESH),
+        name: "mesh-to-indirect",
+        barrier: Barrier::Scope(STAGE_MESH, STAGE_OBJECT | STAGE_MESH),
         reader: Reader::GridIndirect,
     },
 ];
 
 /// The row whose reader is an indirect draw of an object function, a case of its own.
 const INDIRECT_OBJECT_ROW: &[Row] = &[Row {
-    name: "fragment-to-indirect-object",
-    writer: Writer::Fragment,
-    barrier: Barrier::Scope(STAGE_FRAGMENT, STAGE_OBJECT | STAGE_MESH),
+    name: "mesh-to-indirect-object",
+    barrier: Barrier::Scope(STAGE_MESH, STAGE_OBJECT | STAGE_MESH),
     reader: Reader::ObjectIndirect,
 }];
 
@@ -192,15 +156,16 @@ impl MeshBarriers {
         let stop = |at: String, failure: Failure| Abort { at, failure };
         let mut node = Node::branch(at, Vec::new());
 
-        let (writer_mesh, writer_fragment) = row.writer.functions();
         let writes = side
             .mesh_pipeline(
                 library,
                 &MeshFunctions {
                     object: None,
-                    mesh: writer_mesh,
-                    fragment: writer_fragment,
+                    mesh: WRITER,
+                    fragment: FRAGMENT,
                     attachments: 1,
+                    depth: false,
+                    constants: None,
                 },
             )
             .map_err(|failure| stop(format!("{at}/writer-pipeline"), failure))?;
@@ -213,6 +178,8 @@ impl MeshBarriers {
                     mesh: reader_mesh,
                     fragment: FRAGMENT,
                     attachments: 1,
+                    depth: false,
+                    constants: None,
                 },
             )
             .map_err(|failure| stop(format!("{at}/reader-pipeline"), failure))?;
@@ -227,17 +194,10 @@ impl MeshBarriers {
 
         let mut steps = vec![
             MeshStep::Pipeline(writes),
-            match row.writer {
-                Writer::Mesh => MeshStep::MeshBuffer {
-                    buffer: control,
-                    offset: 0,
-                    index: 0,
-                },
-                Writer::Fragment => MeshStep::FragmentBuffer {
-                    buffer: control,
-                    offset: 0,
-                    index: 0,
-                },
+            MeshStep::MeshBuffer {
+                buffer: control,
+                offset: 0,
+                index: 0,
             },
             MeshStep::DrawThreadgroups {
                 groups: ONE,
@@ -312,7 +272,7 @@ impl MeshBarriers {
         }
 
         let outcome = side
-            .mesh_pass(&[target], &steps)
+            .mesh_pass(&[target], None, &steps)
             .map_err(|failure| stop(format!("{at}/pass"), failure))?;
         let mut calls = Node::branch("calls", Vec::new());
         for (index, (step, refused)) in steps.iter().zip(&outcome.refused).enumerate() {
@@ -389,24 +349,14 @@ const ONE: [u32; 3] = [1, 1, 1];
 /// The layout the attachment's texels are read under: the whole 8x8 of level 0 of slice 0, four
 /// 32-bit words a texel, packed, so a diff names the texel's row and the word inside it.
 fn attachment_layout() -> ByteLayout {
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [SIDE, SIDE, 1],
-        },
-        element: Element::U32,
-        row_offset: 0,
-        row_elements: SIDE * TARGET_TEXEL / 4,
-        row_pitch: SIDE * TARGET_TEXEL,
-        rows: SIDE,
-        image_pitch: SIDE * SIDE * TARGET_TEXEL,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+    ByteLayout::image(
+        Aspect::Color,
+        [SIDE, SIDE],
+        Element::U32,
+        SIDE * TARGET_TEXEL / 4,
+        SIDE * TARGET_TEXEL,
+        Gaps::Compared,
+    )
 }
 
 /// The texels the attachment holds a non-zero word in: the probe's `drawn=`.
@@ -429,16 +379,7 @@ impl Case for MeshBarriers {
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.fixture();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{FIXTURE}{extension}"),
-                    entry: FRAGMENT.to_owned(),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&[FRAGMENT])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -446,35 +387,23 @@ impl Case for MeshBarriers {
         let mut rows = Vec::new();
         for row in self.rows {
             rows.extend(row.name.as_bytes());
-            rows.extend(
-                format!("={:?},{:?},{:?}\n", row.writer, row.barrier, row.reader).as_bytes(),
-            );
+            rows.extend(format!("={:?},{:?}\n", row.barrier, row.reader).as_bytes());
         }
         let control: Vec<u8> = CONTROL.iter().flat_map(|word| word.to_le_bytes()).collect();
-        Ok(vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             Input::bytes("buffer:0", &control),
             Input::bytes(
                 "render-targets",
                 format!("1x RGBA32Uint {SIDE}x{SIDE} cleared to zero").as_bytes(),
             ),
             Input::bytes("rows", &rows),
-        ])
+        ]);
+        Ok(inputs)
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = self.fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = crate::case::made(sites, "library", side.library(&loaded.source()))?;
+        let library = self.fixture().library(side, sites, "library")?;
         for row in self.rows {
             self.row(side, library, row, sites)?;
         }

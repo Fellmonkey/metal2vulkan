@@ -47,8 +47,8 @@ use crate::case::{made, Abort, Bindings, Case, Failure, Input, MetalSource, Plan
 use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
 use crate::recording::ShaderRef;
 use crate::texture_query::{HeapTextureQuery as Q, Storage};
-use crate::transcript::{ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value};
-use metal2vulkan::metal::format::ycbcr_format;
+use crate::transcript::{ByteLayout, Digest, Element, Gaps, Node, Observed, Sites, Value};
+use metal2vulkan::metal::format::{ycbcr_format, YCbCrMatrix, YCbCrRange};
 use metal2vulkan::metal::{PixelFormat, TextureType};
 
 /// The case names, as the report and the recordings spell them.
@@ -284,24 +284,17 @@ fn measured() -> Result<Vec<u8>, String> {
 /// a diff names the texel by its row and column and the channel inside it.
 fn step_layout() -> ByteLayout {
     let row_pitch = (W * 3 * 2) as u32;
-    ByteLayout {
-        // The steps are the read-back buffer's `float4`s projected, not the texture's own bytes,
-        // so the region is the buffer they came out of; the rows below are the texture's rows,
-        // which is what makes a diff name the texel by its row and column.
-        region: Region::Buffer {
-            offset: 0,
-            length: (TEXELS * 6) as u64,
-        },
-        element: Element::U16,
-        row_offset: 0,
-        row_elements: (W * 3) as u32,
+    // The steps are the read-back buffer's `float4`s projected, not the texture's own bytes,
+    // so the region is the buffer they came out of; the rows below are the texture's rows,
+    // which is what makes a diff name the texel by its row and column.
+    // The steps are packed: there is nothing between a row's last step and the next row.
+    ByteLayout::rows(
+        H as u32,
+        Element::U16,
+        (W * 3) as u32,
         row_pitch,
-        rows: H as u32,
-        image_pitch: row_pitch * H as u32,
-        images: 1,
-        // The steps are packed: there is nothing between a row's last step and the next row.
-        gaps: Gaps::Ignored,
-    }
+        Gaps::Ignored,
+    )
 }
 
 /// The site the steps sit at.
@@ -360,20 +353,19 @@ impl Case for TexelReads {
         MetalSource::Run
     }
 
+    fn allowances(&self) -> Vec<Allowance> {
+        // The texture is held as its planes, whose note is of a linear sample: the reads are exact.
+        vec![crate::replay::notice_allowance(
+            crate::degradation::Degradation::PlaneSampleConversion.code(),
+        )]
+    }
+
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = Fixture {
             name: READ_FIXTURE,
             entry: READ_ENTRY,
         };
-        let mut shaders = Vec::new();
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{READ_FIXTURE}{extension}"),
-                entry: READ_ENTRY.to_owned(),
-                source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-            });
-        }
-        Ok(shaders)
+        fixture.shaders(&[READ_ENTRY])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -403,11 +395,7 @@ impl Case for TexelReads {
             name: READ_FIXTURE,
             entry: READ_ENTRY,
         };
-        let source = fixture.loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&source.source()))?;
+        let library = fixture.library(side, sites, "library")?;
         let pipeline = made(
             sites,
             "pipeline",
@@ -425,7 +413,7 @@ impl Case for TexelReads {
                     size: [W as u32, H as u32],
                     plane: 0,
                     planes: [(0, ROW), (CHROMA_AT, ROW)],
-                    conversion: None,
+                    conversion: Some((YCbCrRange::Video, YCbCrMatrix::Bt601)),
                 },
             ),
         )?;

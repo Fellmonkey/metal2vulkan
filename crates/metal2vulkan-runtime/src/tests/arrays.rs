@@ -4,6 +4,8 @@
 //!   0, an empty range and one past the class's are
 //!   `Limit::IndexRange`. An index granted already is `Refusal::IndicesGranted`, of any range that
 //!   holds it.
+//! - A texture's run of level elements is the shortest that holds its levels, and runs of mixed
+//!   lengths, given back in any order, leave the elements whole.
 //! - Under a device cfg, on every device of the cfg's kind, the device writes every element of
 //!   set 1 its default at creation, and holds two `VkSampler`s for it; grants work through the
 //!   device; `Device::new`, and making and destroying a second set 1, are timed and reported,
@@ -14,16 +16,14 @@
 //!   of it at every other index, and objects dropped one at a time give their index to the next,
 //!   more than 4,000 sampler states and 65,536 textures in all, the descriptor-slot gauge
 //!   counting each index once and back to zero after them.
-//! - On every device of the cfg's kind, a texture's or a texture buffer's placement and its
-//!   vacating each write their elements in one `vkUpdateDescriptorSets` call: a plain texture, a
-//!   texture that displaces it, a texture buffer that displaces that, a colour render target, and
-//!   the render target's and the texture buffer's vacating.
+//! - No such call leaves a view the last write of an image array, on every device of the cfg's
+//!   kind, and one function makes every such call once the sets are made.
 //! - On every device of the cfg's kind whose limits hold the second-plane array, the device
 //!   supports set 2's layout, makes no set 2 with itself (the gauge reads 0), makes it once
 //!   where asked, again asked hands back the same set (the gauge reads 1), and none is left once
 //!   the device drops; set 2's pool and set are measured, device and host bytes, and reported.
 
-use crate::arrays::Grants;
+use crate::arrays::{Grants, LevelRuns, STORAGE_NULL};
 use crate::error::{Error, Limit, Refusal};
 use crate::IndexClass;
 
@@ -101,14 +101,94 @@ fn an_index_has_one_grant_at_a_time() {
     grants.grant(class, 15, 1).expect("the next index");
 }
 
+/// How many textures of a level count hold runs at once, no run meets another or holds the null
+/// element of a texture of fewer than 16 levels, and the elements are whole again after gives in
+/// orders of their own: runs of mixed lengths, given back out of order twice over, leave as many
+/// runs of the longest as a new set has.
+#[test]
+fn runs_of_level_elements_split_and_join() {
+    let filled = |runs: &mut LevelRuns, levels: &mut dyn FnMut(usize) -> u32| {
+        let mut held: Vec<(u32, u32)> = Vec::new();
+        loop {
+            let levels = levels(held.len());
+            match runs.take(levels) {
+                Some(first) => held.push((first, levels)),
+                None => return held,
+            }
+        }
+    };
+    let whole = |runs: &mut LevelRuns| {
+        let held = filled(runs, &mut |_| 15);
+        assert_eq!(held.len(), 4096);
+        held.into_iter().for_each(|(first, n)| runs.give(first, n));
+    };
+    let mut runs = LevelRuns::new();
+    for (levels, count) in [(1, 65_520), (2, 32_760), (3, 16_380), (8, 8190), (9, 4096)] {
+        let held = filled(&mut runs, &mut |_| levels);
+        assert_eq!(held.len(), count, "{levels} levels");
+        for (first, levels) in held {
+            runs.give(first, levels);
+        }
+        whole(&mut runs);
+    }
+    // A step of 7 through the counts 1 to 15, so neighbours differ.
+    let mixed = &mut |at: usize| 1 + (at as u32 * 7) % 15;
+    let mut held = filled(&mut runs, mixed);
+    let mut taken = vec![false; 65_536];
+    for &(first, levels) in &held {
+        let last = first + levels - 1;
+        assert!(first >= 65_536 && last < STORAGE_NULL, "{first} {levels}");
+        for element in first..=last {
+            let taken = &mut taken[element as usize - 65_536];
+            assert!(!std::mem::replace(taken, true), "{element} twice");
+        }
+    }
+    // Every third goes, the rest is filled up again, and all go from the middle outward.
+    let mut at = 0;
+    held.retain(|&(first, levels)| {
+        at += 1;
+        let keep = at % 3 != 0;
+        if !keep {
+            runs.give(first, levels);
+        }
+        keep
+    });
+    held.extend(filled(&mut runs, mixed));
+    let middle = held.len() / 2;
+    let (low, high) = held.split_at(middle);
+    for &(first, levels) in low.iter().rev().chain(high) {
+        runs.give(first, levels);
+    }
+    whole(&mut runs);
+}
+
+/// Every `vkUpdateDescriptorSets` call of the product's sources is one of these: set 1's fill,
+/// set 2's, both as they are made, and `Arrays::update`, which ends its nulls; a set of a kernel's
+/// buffers, a set of input attachments, and the own kernels' one image, whose command buffers
+/// count nothing. So a write of set 1 or set 2 once made goes through `Arrays::update`.
+#[test]
+fn every_later_write_of_set_1_and_set_2_goes_through_one_call() {
+    let calls: Vec<(String, usize)> = (crate::tests::product_sources().into_iter())
+        .map(|(path, text)| (path, text.matches(".update_descriptor_sets(").count()))
+        .filter(|&(_, calls)| calls > 0)
+        .collect();
+    let want = [
+        ("arrays.rs", 3),
+        ("bound.rs", 1),
+        ("own.rs", 1),
+        ("render_encoder.rs", 1),
+    ];
+    let want = want.map(|(path, calls)| (path.to_owned(), calls));
+    assert_eq!(calls, want, "each source and its calls");
+}
+
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use super::refusal;
     use crate::arrays::{
         layout_counts, make_plane_set, supported, with_arrays_layout, with_planes_layout, Arrays,
-        SAMPLED_BINDING,
+        Written, PLANE_NULL, SAMPLED_BINDING, SAMPLED_NULL, STORAGE_BINDING, STORAGE_NULL,
     };
-    use crate::floor::TEXTURES;
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::{
         Device, DeviceOptions, IndexClass, MemoryClass, PixelFormat, Refusal, SamplerDescriptor,
@@ -281,25 +361,31 @@ mod on_device {
         }
     }
 
-    /// No call writes a null element before an element that names a view, and a colour render
-    /// target's placement writes its second element, its view, first (`Arrays::calls`: each
-    /// call's writes in its order, each null or not): a render target's placement, whose sampled
-    /// element is null; another's placement and its vacating; a texture's placement that
-    /// displaces the first, which writes the second element null beside its own views; a texture
-    /// shaders only write, whose sampled element is null beside its storage view; and a texture
-    /// buffer's placement that displaces that texture, which writes the texture's elements null
-    /// beside its own texel-buffer view. On a device without the attachment feedback loop no
-    /// placement writes a second element; the order of the rest still holds, and the test says
-    /// so.
+    /// Whether `call` (`Arrays::calls`) leaves a view the last write of an image array: set 1's
+    /// sampled or storage textures, or set 2's second planes.
+    fn leaves_a_view(set: vk::DescriptorSet, call: &[Written]) -> bool {
+        (call.iter().enumerate()).any(|(at, &(of, binding, _, null))| {
+            let image = of != set || [SAMPLED_BINDING, STORAGE_BINDING].contains(&binding);
+            let last = !(call[at + 1..].iter()).any(|later| (later.0, later.1) == (of, binding));
+            image && last && !null
+        })
+    }
+
+    /// No call that writes set 1 or set 2 leaves a view the last write of an image array
+    /// (`Arrays::calls`): a colour render target's placement and its vacating; a texture that
+    /// displaces a render target; a texture shaders only write, whose storage element names a
+    /// view; a texture buffer that displaces that; and, where the device holds the second-plane array, a texture
+    /// of a format held in two planes. Each null that ends a call lies at its array's own null
+    /// element, which no object is placed at.
     #[test]
-    fn every_device_writes_an_index_s_views_before_its_nulls_in_its_call() {
+    fn no_call_leaves_a_view_an_image_array_s_last_write() {
         let instance = crate::tests::validation::instance(&[]);
         for (name, physical) in devices_of_the_cfgs_kind(&instance) {
             let device = Device::new(&physical, DeviceOptions::default())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let core = device.core();
             let counters = device.counters();
-            let _grant = (device.grant_indices(IndexClass::Texture, 1, 3))
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let slots = || counters.gauges().descriptor_slots;
             let fell_to = |slots_then: u64| {
@@ -309,23 +395,23 @@ mod on_device {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             };
-            let texture = |usage: TextureUsage, index: u32| {
-                let mut d =
-                    TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 4, 4);
+            let texture = |format: PixelFormat, usage: TextureUsage, index: u32| {
+                let mut d = TextureDescriptor::new(TextureType::Type2D, format, 4, 4);
                 d.usage = usage;
                 d.storage_mode = StorageMode::Private;
                 (device.new_texture(&d, Some(index)))
                     .unwrap_or_else(|error| panic!("{name}: a texture at {index}: {error}"))
             };
+            let color = PixelFormat::RGBA8Unorm;
             let from = core.arrays.calls().len();
-            let target = texture(TextureUsage::RENDER_TARGET, 1);
-            let vacated = texture(TextureUsage::RENDER_TARGET, 2);
+            let target = texture(color, TextureUsage::RENDER_TARGET, 1);
+            let vacated = texture(color, TextureUsage::RENDER_TARGET, 2);
             let held = slots();
             drop(vacated);
             fell_to(held - 1);
             let read_write = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
-            let displacing = texture(read_write, 1);
-            let written = texture(TextureUsage::SHADER_WRITE, 3);
+            let displacing = texture(color, read_write, 1);
+            let written = texture(color, TextureUsage::SHADER_WRITE, 3);
             let block = (device.take_block(MemoryClass::Shared, 4096)).expect("a block");
             let data = (device.new_buffer(block.id, 0, 4096, None)).expect("a buffer");
             let mut d =
@@ -333,47 +419,54 @@ mod on_device {
             d.usage = TextureUsage::SHADER_READ;
             let texels = (data.new_texture(&d, Some(3), 0, 16))
                 .unwrap_or_else(|error| panic!("{name}: a texture buffer at 3: {error}"));
+            let two = core
+                .arrays
+                .planes_layout()
+                .map(|_| texture(PixelFormat::RGB10A82PXR10, TextureUsage::SHADER_READ, 4));
             let calls = core.arrays.calls().split_off(from);
             assert_eq!(
                 calls.len(),
-                6,
-                "{name}: two render targets' placements, a vacating, a displacing texture's, a \
-                 write-only texture's and a displacing texture buffer's placements; calls: \
-                 {calls:?}"
-            );
-            let null_first: Vec<_> = (calls.iter())
-                .filter(|call| {
-                    !(call.iter())
-                        .skip_while(|write| !write.3)
-                        .all(|write| write.3)
-                })
-                .collect();
-            assert!(
-                null_first.is_empty(),
-                "{name}: calls that write a null element before a view: {null_first:?}; \
-                 every call: {calls:?}"
+                6 + usize::from(two.is_some()),
+                "{name}: one call for each placement and the vacating; calls: {calls:?}"
             );
             let set = core.arrays.set();
-            let first = (calls.first()).and_then(|call| call.first()).copied();
-            match core.feedback_loop {
-                true => assert_eq!(
-                    first,
-                    Some((set, SAMPLED_BINDING, 1 + TEXTURES, false)),
-                    "{name}: the render target's placement's first write; every call: {calls:?}"
-                ),
-                false => println!("{name}: no feedback loop, so no second element is written"),
+            let ending: Vec<_> = (calls.iter())
+                .filter(|call| leaves_a_view(set, call))
+                .collect();
+            assert!(
+                ending.is_empty(),
+                "{name}: calls that leave a view an image array's last write: {ending:?}; every \
+                 call: {calls:?}"
+            );
+            let ends_at = |at: usize, end: Written| {
+                assert!(
+                    calls[at].contains(&end),
+                    "{name}: call {at} writes {end:?}; every call: {calls:?}"
+                )
+            };
+            // The displacing texture's sampled and storage views, the write-only one's.
+            for at in [3, 4] {
+                ends_at(at, (set, STORAGE_BINDING, STORAGE_NULL, true));
+            }
+            ends_at(3, (set, SAMPLED_BINDING, SAMPLED_NULL, true));
+            if two.is_some() {
+                let planes = core.arrays.plane_set().expect("set 2");
+                ends_at(6, (planes, 0, PLANE_NULL, true));
             }
             println!(
-                "{name}: views before nulls in each of {} calls: {calls:?}",
+                "{name}: no view last in each of {} calls: {calls:?}",
                 calls.len()
             );
-            drop((target, displacing, written, texels, data, block, device));
+            drop((
+                target, displacing, written, texels, two, data, block, device,
+            ));
         }
     }
 
     /// The floor's last item, asked of the created device: every device of the cfg's kind
     /// supports both of the runtime's set layouts (`vkGetDescriptorSetLayoutSupport`), the empty
-    /// set 0 and set 1 of the arrays, which `Device::new` asks before it makes them.
+    /// set 0 and set 1 of the arrays, which `Device::new` asks before it makes them. Each device
+    /// prints `TAILCARD <device> set 1 fetch tail <elements>`, 0 without the tail.
     #[test]
     fn every_device_supports_the_runtimes_set_layouts() {
         let instance = crate::tests::validation::instance(&[]);
@@ -389,14 +482,14 @@ mod on_device {
             let empty = vk::DescriptorSetLayoutCreateInfo::default();
             // SAFETY: the device is live, with the floor's features.
             unsafe { supported(raw, &empty, 0) }.unwrap_or_else(|error| panic!("{name}: {error}"));
-            let mut counts = layout_counts();
-            counts[crate::arrays::SAMPLED_BINDING as usize] += device.core().arrays.fetch_elements;
+            let tail = device.core().arrays.fetch_elements;
+            let counts = layout_counts(tail);
             with_arrays_layout(counts, |info| {
                 // SAFETY: the device is live, with the floor's features.
                 unsafe { supported(raw, info, 1) }
             })
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-            println!("floor: {name}: set layouts 0 and 1 supported");
+            println!("TAILCARD {name} set 1 fetch tail {tail}");
             if device.core().translator.profile().second_planes() {
                 with_planes_layout(|info| {
                     // SAFETY: the device is live, with the floor's features.
@@ -446,7 +539,10 @@ mod on_device {
                 false => 0,
             };
             let planes = core.translator.profile().second_planes();
-            let inputs = !core.feedback_loop;
+            let inputs = match core.capabilities.feedback_loop {
+                true => 0,
+                false => core.capabilities.in_place_colors,
+            };
             let made = (buffers, planes, inputs, core.arrays.fetch_elements);
             let second = unsafe { Arrays::new(&core.device, &counters, made) }
                 .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));

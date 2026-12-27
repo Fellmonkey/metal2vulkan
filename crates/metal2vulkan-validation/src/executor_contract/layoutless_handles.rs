@@ -49,10 +49,10 @@
 //! grammar: the local name after the operand's type, outside any group, so a named type and a
 //! constant expression's contents (types and globals) are no local value. It reads a handle, and
 //! the address a handle is loaded through, out of an aggregate member by member, through
-//! insertions, extractions, `phi`s, a defined callee's `ret`s and a parameter's call sites, as the
-//! translator resolves a pointer read out of one; a member of an aggregate made by a `select`, a
-//! `freeze` or a load, which the translator's arith family refuses to read, is untraced
-//! (`aggregate:select`, `aggregate:freeze`, `aggregate:load`). It errs toward raising,
+//! insertions, extractions, `select`s, `phi`s, a defined callee's `ret`s and a parameter's call sites,
+//! as the translator resolves a pointer read out of one; a member of an aggregate made by a `freeze`
+//! or a load, which the translator's arith family refuses to read, is untraced
+//! (`aggregate:freeze`, `aggregate:load`). It errs toward raising,
 //! and stops at 4096 steps per question (`TRACE_STEPS`), after which the value may be anything.
 //! Each raise names its reason ([`Unplaced`]), which the focused audit counts.
 
@@ -61,6 +61,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{instruction, split_top_level, ssa_names};
 use crate::air::reflect::{ResourceKind, ShaderInterface};
+use crate::air::text::{global_name, parenthesized};
 use crate::requirement::ToolingRequirement;
 
 /// The most definitions one backward trace visits before its value may be anything.
@@ -956,7 +957,7 @@ impl<'a> Text<'a> {
     /// value), for a member apart from it with its base aggregate, and for a member that holds it
     /// with both ([`inserted`]). The member asked for goes through `phi`s, a defined callee's
     /// `ret`s and a parameter's call sites (the translator inlines every function the module
-    /// defines). A member of an aggregate made by a `select`, a `freeze` or a load is
+    /// defines). A member of an aggregate made by a `freeze` or a load is
     /// [`Source::Unknown`] ([`GaveUp::Aggregate`]): the arith family refuses to read one. Anywhere
     /// else (a vector, a definition the trace does not follow) the whole value is asked for, as a
     /// value without members is.
@@ -1027,12 +1028,12 @@ impl<'a> Text<'a> {
             };
             let (opcode, rest) = text.split_once(' ').unwrap_or((text, ""));
             match opcode {
-                // A member of an aggregate made by a `select`, a `freeze` or a load: the arith
+                // A member of an aggregate made by a `freeze` or a load: the arith
                 // family has no model for such an aggregate's members and refuses the extraction
                 // (`lower::arith::aggregate`), so the member walk gives up. Every aggregate it
                 // walks with a member asked for holds a pointer: each walk starts at a pointer
                 // and asks for the member that holds it.
-                "select" | "freeze" | "load" if members && !member.is_empty() => {
+                "freeze" | "load" if members && !member.is_empty() => {
                     self.gave_up(GaveUp::Aggregate(opcode));
                     out.insert(Source::Unknown);
                 }
@@ -1332,46 +1333,11 @@ fn call(text: &str) -> Option<(Callee<'_>, Vec<&str>)> {
     None
 }
 
-/// The global name at the start of `text` (without its `@` and quotes) and the text after it.
-fn global_name(text: &str) -> Option<(&str, &str)> {
-    let text = text.strip_prefix('@')?;
-    if let Some(quoted) = text.strip_prefix('"') {
-        let end = quoted.find('"')?;
-        return Some((&quoted[..end], &quoted[end + 1..]));
-    }
-    let end = text
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '$' | '-')))
-        .unwrap_or(text.len());
-    Some((&text[..end], &text[end..]))
-}
-
 /// Whether the typed pointer operand `operand` points into thread memory: address space 0, which
 /// LLVM's text spells `ptr` with no address space or `ptr addrspace(0)`.
 fn thread_pointer(operand: &str) -> bool {
     operand.starts_with("ptr addrspace(0)")
         || (operand.starts_with("ptr ") && !operand.starts_with("ptr addrspace("))
-}
-
-/// The text inside the parenthesized list that `text` starts with, and the text after it.
-fn parenthesized(text: &str) -> Option<(&str, &str)> {
-    let inner = text.strip_prefix('(')?;
-    let mut depth = 1usize;
-    let mut quoted = false;
-    for (index, ch) in inner.char_indices() {
-        match ch {
-            '"' => quoted = !quoted,
-            _ if quoted => {}
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((&inner[..index], &inner[index + 1..]));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1650,8 +1616,8 @@ mod tests {
             .unwrap()
     }
 
-    /// The thread-memory reason against what the translator refuses, read on two committed
-    /// profiles for edits of owned public fixtures:
+    /// The thread-memory reason, and the translator's answer, read on two committed profiles for edits
+    /// of owned public fixtures. Every one compiles:
     /// - a thread struct holding a plain buffer's own address beside a texture parameter, both
     ///   loaded back and used (`a4_query_dynamic_level`, its `lod` buffer read through the loaded
     ///   address and its texture queried through the loaded handle): not raised, compiled. The
@@ -1662,10 +1628,11 @@ mod tests {
     ///   field and dominates it (`canon::forward`), before lowering, so the handle is the buffer's
     ///   own load. The direction is safe: the checker refuses a case the translator would lower,
     ///   never the reverse;
-    /// - the same word in a field written twice (null, then the word): raised, and refused as a
-    ///   pointer cell holding a handle of a dynamic root (`AccessCause::PointerCell`);
+    /// - the same word in a field written twice (null, then the word): raised, compiled. The
+    ///   over-raise again: thread memory whose every access is a pointer's holds the buffer's
+    ///   handle as it is, and the load joins the handles stored (`lower::access::cell`);
     /// - the same word in one of two allocas whose addresses a `select` merges before the load:
-    ///   raised, and refused the same way;
+    ///   raised, compiled, as the field written twice;
     /// - the same word through the alloca's address stored into a second alloca and loaded back:
     ///   not raised, compiled. The translator forwards both allocas, so the handle is the buffer's
     ///   own load, and the trace reads a handle loaded through a pointer loaded from thread memory as
@@ -1673,24 +1640,17 @@ mod tests {
     /// - the same word stored to one alloca, loaded back and stored to a second, from which the
     ///   handle is loaded, each alloca written once: raised, compiled. The over-raise of the
     ///   forwarded word, once per alloca: the translator forwards both;
-    /// - the same copy into a field written twice, or out of one: raised, and refused as a pointer
-    ///   cell;
-    /// - the same copy into two allocas whose addresses a `select` merges before the load: raised,
-    ///   and refused the same way;
-    /// - the word copied twice over, through three allocas, the last a field written twice: raised,
-    ///   and refused the same way;
+    /// - the same copy into a field written twice, or out of one, into two allocas whose addresses
+    ///   a `select` merges before the load, or twice over through three allocas, the last a field
+    ///   written twice: raised, compiled;
     /// - the word's bytes copied by `llvm.memcpy` from its alloca into a second, from which the
-    ///   handle is loaded, written once by the copy or written null first: raised, and refused the
-    ///   same way (the translator forwards no load through a copy).
-    ///
-    /// No shape the translator refuses goes unraised. Each refusal's cause is one the authored
-    /// compile census names as the trace's to predict (`worker::compile::handle_cause`).
-    /// `llvm-as` assembles the modules for the translator; without it that half skips visibly.
+    ///   handle is loaded, written once by the copy or written null first: raised, compiled;
+    /// - the word in one of two allocas whose addresses a `select` merges before the load, an
+    ///   integer in the other, and the word's texture queried as well: raised, compiled. Such memory
+    ///   holds data, and the word there is the handle's resource ID (`memory::handles::moves`).
     #[test]
-    fn thread_memory_raises_where_the_translator_refuses_the_handle() {
-        use crate::acceptance::{compile_pipeline, PipelineCompileError, PipelineRequest};
-        use crate::worker::compile::handle_cause;
-        use metal2vulkan::error::{AccessCause, Cause, Error};
+    fn a_plain_buffer_s_word_kept_in_thread_memory_is_raised() {
+        use crate::acceptance::{compile_pipeline, PipelineRequest};
 
         let address = {
             let module = engine_fixture("a4_query_dynamic_level");
@@ -1760,10 +1720,12 @@ mod tests {
         };
         let memcpy_once = memcpy("");
         let memcpy_into_twice = memcpy("  store ptr addrspace(1) null, ptr %at, align 8\n");
-        let pointer_cell = format!(
-            "refused {:?} {:?}",
-            Some(Cause::Access(AccessCause::PointerCell)),
-            Some("Access(PointerCell)")
+        let beside_data = edited(
+            &word(
+                "  %cell = alloca ptr addrspace(1), align 8\n  %other = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) %word, ptr %cell, align 8\n  store i64 0, ptr %other, align 8\n  %flag = load i32, ptr addrspace(1) %1, align 4\n  %pick = icmp eq i32 %flag, 0\n  %at = select i1 %pick, ptr %cell, ptr %other\n",
+            ),
+            "@air.get_width_texture_2d(ptr addrspace(1) readonly captures(none) %7,",
+            "@air.get_width_texture_2d(ptr addrspace(1) readonly captures(none) %word,",
         );
         let raised = vec![Unplaced::ThreadMemory];
         let shapes = [
@@ -1772,35 +1734,25 @@ mod tests {
                 "a4_query_dynamic_level",
                 address,
                 vec![],
-                "compiled",
             ),
-            (
-                "a forwarded word",
-                "ubh_sampled",
-                forwarded,
-                raised.clone(),
-                "compiled",
-            ),
+            ("a forwarded word", "ubh_sampled", forwarded, raised.clone()),
             (
                 "a word in a field written twice",
                 "ubh_sampled",
                 twice,
                 raised.clone(),
-                pointer_cell.as_str(),
             ),
             (
                 "a word behind a select of allocas",
                 "ubh_sampled",
                 merged,
                 raised.clone(),
-                pointer_cell.as_str(),
             ),
             (
                 "a word behind a stored address",
                 "ubh_sampled",
                 stored,
                 vec![],
-                "compiled",
             ),
             // A second forwarding over-raise: the translator forwards the copy's load and the
             // handle's, so the handle is the buffer's own load.
@@ -1809,101 +1761,66 @@ mod tests {
                 "ubh_sampled",
                 copy_once,
                 raised.clone(),
-                "compiled",
             ),
             (
                 "a word copied into a field written twice",
                 "ubh_sampled",
                 copy_into_twice,
                 raised.clone(),
-                pointer_cell.as_str(),
             ),
             (
                 "a word copied out of a field written twice",
                 "ubh_sampled",
                 copy_out_of_twice,
                 raised.clone(),
-                pointer_cell.as_str(),
             ),
             (
                 "a word copied behind a select of allocas",
                 "ubh_sampled",
                 copy_merged,
                 raised.clone(),
-                pointer_cell.as_str(),
             ),
             (
                 "a word copied twice over",
                 "ubh_sampled",
                 copy_chain,
                 raised.clone(),
-                pointer_cell.as_str(),
             ),
             (
                 "a word's bytes copied, each alloca written once",
                 "ubh_sampled",
                 memcpy_once,
                 raised.clone(),
-                pointer_cell.as_str(),
             ),
             (
                 "a word's bytes copied into a field written twice",
                 "ubh_sampled",
                 memcpy_into_twice,
+                raised.clone(),
+            ),
+            (
+                "a word in memory that holds data",
+                "ubh_sampled",
+                beside_data,
                 raised,
-                pointer_cell.as_str(),
             ),
         ];
         let profiles = ["gate-lavapipe", "amd-780m-radv"];
-        let mut seen = Vec::new();
-        let mut want = Vec::new();
-        for (name, entry, module, reasons, outcome) in &shapes {
+        for (name, entry, module, reasons) in &shapes {
             let text = crate::air::entry_text(module, entry).unwrap().into_owned();
             let reflection = inspect(&text, Stage::Kernel, entry, &[]).unwrap();
-            let traced = layoutless_handles(&text, &reflection)
-                .reasons()
-                .collect::<Vec<_>>();
-            let bitcode = match metal2vulkan_devtools::llvm_assemble_text(module) {
-                Ok(bitcode) => Some(bitcode),
-                Err(metal2vulkan_devtools::AssembleError::Missing(why)) => {
-                    eprintln!("SKIPPED: the translator's half: {why}");
-                    None
-                }
-                Err(error) => panic!("{name}: llvm-as: {error:?}"),
-            };
-            let mut outcomes = Vec::new();
-            let mut wanted = Vec::new();
+            let traced = layoutless_handles(&text, &reflection);
+            assert_eq!(&traced.reasons().collect::<Vec<_>>(), reasons, "{name}");
+            let bitcode = metal2vulkan_devtools::llvm_assemble_text(module);
             for profile in profiles {
-                let Some(bitcode) = &bitcode else { break };
                 let device = crate::engine::load_device(profile).unwrap();
                 let request = PipelineRequest::Compute {
                     entry: entry.to_string(),
                     constants: Default::default(),
                 };
-                let got = match compile_pipeline(&[bitcode.as_slice()], &request, &device, None) {
-                    Ok(_) => "compiled".to_string(),
-                    Err(PipelineCompileError::Product(error)) => match &error {
-                        Error::Unsupported(refusal) => {
-                            format!("refused {:?} {:?}", refusal.cause, handle_cause(&error))
-                        }
-                        other => format!("failed {other:?}"),
-                    },
-                    Err(other) => format!("failed {other:?}"),
-                };
-                outcomes.push((profile, got));
-                wanted.push((profile, outcome.to_string()));
-            }
-            seen.push((*name, traced, outcomes));
-            want.push((*name, reasons.clone(), wanted));
-        }
-        assert_eq!(seen, want);
-        // No shape the translator refuses goes unraised.
-        for (name, traced, outcomes) in &seen {
-            for (profile, outcome) in outcomes {
-                assert!(
-                    !outcome.starts_with("refused") || traced.contains(&Unplaced::ThreadMemory),
-                    "{name} on {profile}: {outcome}, raised {traced:?}"
-                );
+                if let Err(error) = compile_pipeline(&[&bitcode], &request, &device, None) {
+                    panic!("{name} on {profile}: {error:?}");
+                }
             }
         }
     }
@@ -1915,19 +1832,18 @@ mod tests {
     /// - `a4_query_dynamic_level`'s texture parameter, extracted and queried: nothing raised,
     ///   compiled. Read whole, the extraction took in the buffer pointer and the multiply;
     /// - `ubh_sampled`'s texture handle read out of the plain buffer at a constant offset, in that
-    ///   pack, in a pack of one member, or in one of two packs a helper returns from two branches
-    ///   (two handles of the buffer, at offsets 0 and 16): nothing raised, compiled (the translator
-    ///   resolves the handle along its member's path, through the inlined return's `phi`);
+    ///   pack, in a pack of one member, or in one of two packs that a helper returns from two branches
+    ///   or a `select` chooses (two handles of the buffer, at offsets 0 and 16): nothing raised,
+    ///   compiled (the translator resolves the handle along its member's path, through the inlined
+    ///   return's `phi` and a choice between each member);
     /// - the buffer pointer extracted and used as `ubh_sampled`'s sampler, at once or through its
     ///   nested struct: buffer_as_handle, and the translator refuses it (`HandleAsPointer`);
-    /// - the texture handle extracted from an aggregate loaded out of the plain buffer, or from a
-    ///   `select` of two packs: untraced (`aggregate:load`, `aggregate:select`), and the translator
-    ///   refuses the aggregate's load or `select` (`Lowering(Arith)`, `PointerAggregateLoad` or
-    ///   `PointerAggregateSelect`).
+    /// - the texture handle extracted from an aggregate loaded out of the plain buffer: untraced
+    ///   (`aggregate:load`), and the translator refuses the aggregate's load (`Lowering(Arith)`,
+    ///   `PointerAggregateLoad`).
     ///
-    /// No shape the translator refuses goes unraised. The authored compile census names neither
-    /// refusal's cause as the trace's to predict (`worker::compile::handle_cause`). `llvm-as`
-    /// assembles the modules for the translator; without it that half skips visibly.
+    /// No shape the translator refuses goes unraised. The authored compile census does not name that
+    /// refusal's cause as the trace's to predict (`worker::compile::handle_cause`).
     #[test]
     fn an_aggregate_s_member_is_traced_alone() {
         use crate::acceptance::{compile_pipeline, PipelineCompileError, PipelineRequest};
@@ -1993,7 +1909,6 @@ mod tests {
             &format!("{pack}  %inner = extractvalue {PACK} %pack, 1\n  %5 = extractvalue {{ ptr addrspace(2) }} %inner, 0\n"),
         );
         let arith_load = "refused Lowering(Arith) Some(Arith(PointerAggregateLoad)) None";
-        let arith_select = "refused Lowering(Arith) Some(Arith(PointerAggregateSelect)) None";
         let handle_as_pointer = "refused HandleAsPointer None None";
         let buffer = vec![Unplaced::BufferAsHandle];
         let untraced = vec![Unplaced::Untraced];
@@ -2051,7 +1966,7 @@ mod tests {
                 "the handle in a loaded aggregate",
                 "ubh_sampled",
                 loaded,
-                untraced.clone(),
+                untraced,
                 step("aggregate:load"),
                 arith_load,
             ),
@@ -2059,9 +1974,9 @@ mod tests {
                 "the handle in a select of two packs",
                 "ubh_sampled",
                 selected,
-                untraced,
-                step("aggregate:select"),
-                arith_select,
+                vec![],
+                BTreeSet::new(),
+                "compiled",
             ),
         ];
         let profiles = ["gate-lavapipe", "amd-780m-radv"];
@@ -2074,14 +1989,7 @@ mod tests {
                 .reasons()
                 .collect::<Vec<_>>();
             let gave_up = untraced_steps(&text, &reflection);
-            let bitcode = match metal2vulkan_devtools::llvm_assemble_text(module) {
-                Ok(bitcode) => Some(bitcode),
-                Err(metal2vulkan_devtools::AssembleError::Missing(why)) => {
-                    eprintln!("SKIPPED: the translator's half: {why}");
-                    None
-                }
-                Err(error) => panic!("{name}: llvm-as: {error:?}"),
-            };
+            let bitcode = Some(metal2vulkan_devtools::llvm_assemble_text(module));
             let mut outcomes = Vec::new();
             let mut wanted = Vec::new();
             for profile in profiles {

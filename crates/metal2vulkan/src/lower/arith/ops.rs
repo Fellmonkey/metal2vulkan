@@ -11,7 +11,7 @@ use crate::spirv::builder::ops::arith::RemainderSign;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, TypeRule};
 use crate::spirv::ids::{TypeId, Value};
-use crate::spirv::ir::{BinOp, ConstBits, Constant, Contraction, ConvOp, GlslOp, Type, UnOp};
+use crate::spirv::ir::{BinOp, Constant, Contraction, ConvOp, GlslOp, Type, UnOp};
 
 /// The all-ones value of `bits` bits.
 pub fn ones(bits: u8) -> u64 {
@@ -51,10 +51,7 @@ pub fn ty(fb: &mut FunctionBuilder<'_>, f: Form) -> BResult<TypeId> {
 
 /// The low word of 64-bit integer `x` (a GEP's index word).
 pub fn low_word(fb: &mut FunctionBuilder<'_>, x: Value) -> BResult<Value> {
-    let u = fb.module().ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u = fb.uint_ty(32)?;
     fb.convert(ConvOp::UConvert, x, u)
 }
 
@@ -74,10 +71,7 @@ pub fn splat(fb: &mut FunctionBuilder<'_>, f: Form, bits: u64) -> BResult<Value>
         Held::Bool => bits & 1,
         _ => bits & ones(f.container()),
     };
-    let s = fb.module().constant(Constant::Scalar {
-        ty: e,
-        bits: ConstBits(bits),
-    })?;
+    let s = fb.module().scalar_const(e, bits)?;
     let c = if f.lanes == 1 {
         s
     } else {
@@ -86,6 +80,24 @@ pub fn splat(fb: &mut FunctionBuilder<'_>, f: Form, bits: u64) -> BResult<Value>
             ty: t,
             parts: vec![s; usize::from(f.lanes)].into(),
         })?
+    };
+    fb.module().const_value(c)
+}
+
+/// The constant of integer form `f` whose lanes hold `bits`, one number a lane.
+pub fn literals(fb: &mut FunctionBuilder<'_>, f: Form, bits: &[u64]) -> BResult<Value> {
+    let e = elem_ty(fb, f.held)?;
+    let mut parts = Vec::with_capacity(bits.len());
+    for &k in bits {
+        parts.push(fb.module().scalar_const(e, k & ones(f.container()))?);
+    }
+    let c = match parts[..] {
+        [one] => one,
+        _ => {
+            let ty = ty(fb, f)?;
+            let parts = parts.into();
+            (fb.module()).constant(Constant::Composite { ty, parts })?
+        }
     };
     fb.module().const_value(c)
 }
@@ -196,8 +208,14 @@ pub fn int_binary(
         }
         AirBin::UDiv => bin(fb, BinOp::UDiv, a, b),
         AirBin::URem => bin(fb, BinOp::UMod, a, b),
-        AirBin::LShr => bin(fb, BinOp::ShiftRightLogical, a, b),
-        AirBin::And => bin(fb, BinOp::BitwiseAnd, a, b),
+        AirBin::LShr => shift_down(fb, f, a, b),
+        AirBin::And => {
+            let r = bin(fb, BinOp::BitwiseAnd, a, b)?;
+            if f.container() == 32 && (top_clear(fb, f, a)? || top_clear(fb, f, b)?) {
+                fb.note_top_clear(r);
+            }
+            Ok(r)
+        }
         AirBin::Or => bin(fb, BinOp::BitwiseOr, a, b),
         AirBin::Xor => bin(fb, BinOp::BitwiseXor, a, b),
         AirBin::SDiv | AirBin::SRem => {
@@ -218,6 +236,47 @@ pub fn int_binary(
             float_binary(fb, op, f, Contraction::Forbidden, a, b)
         }
     }
+}
+
+/// Whether the top bit of every lane of `x`, a value of a 32-bit container, is clear by a literal:
+/// `x` is one, or an AND with one.
+fn top_clear(fb: &FunctionBuilder<'_>, f: Form, x: Value) -> BResult<bool> {
+    if fb.is_top_clear(x) {
+        return Ok(true);
+    }
+    for lane in 0..u32::from(f.lanes) {
+        if !fb.literal_lane(x, lane)?.is_some_and(|v| v >> 31 == 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The logical shift `a >> b`. A literal whose top bit is clear, or an AND with one, is shifted by
+/// a computed amount with the arithmetic shift, on every device: the same word for the same price.
+/// Mesa's compiler for Intel's GPUs of Gfx12 and later joins a logical shift and a mask of a
+/// computed width to one bit-field extract, whose literal base it writes as a 16-bit immediate that
+/// the GPU reads twice over (`math::extract_from_literal`); it joins no arithmetic shift.
+fn shift_down(fb: &mut FunctionBuilder<'_>, f: Form, a: Value, b: Value) -> BResult<Value> {
+    let logical = BinOp::ShiftRightLogical;
+    if f.container() != 32 || fb.is_const(b)? {
+        return fb.binary(logical, a, b);
+    }
+    if top_clear(fb, f, a)? {
+        return fb.binary(BinOp::ShiftRightArithmetic, a, b);
+    }
+    let mut r = fb.binary(logical, a, b)?;
+    if f.lanes > 1 {
+        for lane in 0..u32::from(f.lanes) {
+            if fb.literal_lane(a, lane)?.is_some_and(|v| v >> 31 == 0) {
+                let x = fb.composite_extract(a, &[lane])?;
+                let amount = fb.composite_extract(b, &[lane])?;
+                let one = fb.binary(BinOp::ShiftRightArithmetic, x, amount)?;
+                r = fb.composite_insert(one, r, &[lane])?;
+            }
+        }
+    }
+    Ok(r)
 }
 
 /// A binary operator on `i1` values (scalars or vectors of `bool`). Division and shifts have one
@@ -281,8 +340,9 @@ pub fn f16_binary_words(f: Form) -> u32 {
 /// ([`narrow::round`]), so no conversion barrier and no conversion pair, which a device's compiler
 /// spends most on (ANV's register allocation grows with the values the pairs add).
 ///
-/// The instruction is Metal's, by the Vulkan spec, in an entry declaring the 16-bit float controls the module's roundings take
-/// ([`narrow::controlled_modes`]): the precision table "for IEEE754 half- (16 bit) and single- (32
+/// The instruction is Metal's, by the Vulkan spec, in an entry declaring the three 16-bit float
+/// controls ([`narrow::controlled_modes`]), and within the notes the module records for one the
+/// entry cannot declare: the precision table "for IEEE754 half- (16 bit) and single- (32
 /// bit) precision instructions" lists `OpFAdd`, `OpFSub` and `OpFMul` as "Correctly rounded",
 /// "according to IEEE 754 roundTiesToEven" under `RoundingModeRTE`, `DenormPreserve` keeps
 /// denormal operands and results, and `SignedZeroInfNanPreserve` the zero signs IEEE 754 gives. That
@@ -336,10 +396,7 @@ pub fn float_ty(fb: &mut FunctionBuilder<'_>, lanes: u8, width: u8) -> BResult<T
 /// The 16-bit float of bits `bits` on each of `lanes` lanes, a constant.
 pub fn f16_splat(fb: &mut FunctionBuilder<'_>, lanes: u8, bits: u16) -> BResult<Value> {
     let e = fb.module().ty(Type::Float { width: 16 })?;
-    let s = fb.module().constant(Constant::Scalar {
-        ty: e,
-        bits: ConstBits(u64::from(bits)),
-    })?;
+    let s = fb.module().scalar_const(e, u64::from(bits))?;
     let k = match lanes {
         1 => s,
         n => {
@@ -635,6 +692,9 @@ pub fn int_to_float(
         ConvOp::ConvertUToF
     };
     let r = fb.convert(op, x, t)?;
+    if narrow::holds_integers(from, signed, to) {
+        return Ok(r);
+    }
     narrow::round_integer(fb, to, r)
 }
 
@@ -776,7 +836,7 @@ fn of_lanes_bits(fb: &mut FunctionBuilder<'_>, to: Form, bits: &[Value]) -> BRes
 }
 
 /// Lane `i` of `x` (form `f`).
-fn lane(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, i: u8) -> BResult<Value> {
+pub(super) fn lane(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, i: u8) -> BResult<Value> {
     if f.lanes == 1 {
         Ok(x)
     } else {

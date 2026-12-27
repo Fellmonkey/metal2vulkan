@@ -3,8 +3,10 @@
 //! Errors are counted apart from verdicts. A stale recording is not a verdict, and printing it as
 //! one would let it read as coverage.
 
-use crate::compare::Unfired;
+use crate::compare::{Unfired, Used};
 use crate::known_gaps::{against, Expectation, Expects, KnownGap};
+use crate::late::Late;
+use crate::lost_writes::{Suspect, MOST_CASES};
 use crate::replay::{ReplayError, Replayed};
 use crate::verdict::Verdict;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +19,10 @@ pub struct Report {
     /// What the replay holds of each divergent case beyond its transcript, by the case's name
     /// ([`crate::diagnosis::divergent`]), for [`Report::divergences`].
     held: Vec<(String, Vec<String>)>,
+    /// The cases that differed as a lost colour write does, a loss or not ([`crate::lost_writes`]).
+    suspects: Vec<Suspect>,
+    /// The cases whose first run met a translation not made in its time ([`crate::late`]).
+    late: Vec<Late>,
 }
 
 impl Report {
@@ -49,6 +55,17 @@ impl Report {
         self.held.push((case.to_owned(), lines));
     }
 
+    /// Add a case that differed as a lost colour write does, replayed again: its divergence stays a
+    /// row, and where it was a loss the ledger's reading passes it ([`Report::unexpected`]).
+    pub fn suspect(&mut self, suspect: Suspect) {
+        self.suspects.push(suspect);
+    }
+
+    /// The cases that differed as a lost colour write does, a loss or not.
+    pub fn suspects(&self) -> &[Suspect] {
+        &self.suspects
+    }
+
     /// What the replay held of each case whose divergence the ledger does not expect (an
     /// [`Expectation::Unlisted`] of [`Expects::Divergent`] in `unexpected`), a block a case in the
     /// order the cases ran; empty where there is none, so a run whose divergences the ledger
@@ -76,6 +93,16 @@ impl Report {
         out
     }
 
+    /// Add a case whose first run met a translation not made in its time.
+    pub fn late(&mut self, late: Late) {
+        self.late.push(late);
+    }
+
+    /// The cases whose first run met a translation not made in its time.
+    pub fn late_cases(&self) -> &[Late] {
+        &self.late
+    }
+
     /// The rows.
     pub fn rows(&self) -> &[Replayed] {
         &self.rows
@@ -95,6 +122,23 @@ impl Report {
         counts
     }
 
+    /// What the matrix reads of the cases this venue lacks a feature for (`docs/VALIDATION.md`): a
+    /// line naming each, as it names a test that skipped, then their count, a record. Such a row
+    /// passes, so a feature the runtime stops offering changes no verdict's standing: the count
+    /// against the base's is what tells it, and the names say of which case.
+    pub fn lacking_records(&self) -> String {
+        let mut out = String::new();
+        let mut lacking = 0;
+        for row in &self.rows {
+            if let Verdict::LacksFeature { needs } = &row.verdict {
+                let needs = needs.replace('\n', " ");
+                out.push_str(&format!("M2V-SKIPPED conformance/{} {needs}\n", row.case));
+                lacking += 1;
+            }
+        }
+        out + &format!("M2V-MATRIX metric conformance/lacks_feature {lacking}\n")
+    }
+
     /// Whether the selection is compliant: no divergence, no refusal, no unrecorded case and no
     /// error. A venue that lacks a feature does not spoil it; a case nobody recorded does.
     pub fn is_compliant(&self) -> bool {
@@ -107,9 +151,17 @@ impl Report {
     ///
     /// This is what the command exits by. It does not touch a verdict: a refusal the ledger
     /// expects is still a `Refused` row in the counts and is still printed in full, because the
-    /// ledger's rows are open bugs rather than accepted differences.
+    /// ledger's rows are open bugs rather than accepted differences. Neither is a colour write its
+    /// driver lost ([`Report::suspect`]), of [`MOST_CASES`] cases at most.
     pub fn unexpected(&self, ledger: &[KnownGap]) -> Vec<Expectation> {
         let mut found = against(&self.rows, ledger);
+        let lost = || self.suspects.iter().filter(|suspect| suspect.is_loss());
+        if lost().count() <= MOST_CASES {
+            found.retain(|why| {
+                let lost = |at: &str| lost().any(|lost| lost.case == at);
+                !matches!(why, Expectation::Unlisted { case, .. } if lost(case))
+            });
+        }
         for error in &self.errors {
             found.push(Expectation::NotLedgerable {
                 case: "a case that could not be replayed".to_owned(),
@@ -238,24 +290,6 @@ impl Report {
             .collect()
     }
 
-    /// Each case's allowances, as (fired, named, never fired), for the cases that named any.
-    ///
-    /// Per case rather than only in total, because the total says a number and this says which
-    /// case's claim it is. A case appearing once per venue is summed over its venues.
-    pub fn allowances_by_case(&self) -> BTreeMap<&str, (usize, usize, usize)> {
-        let mut by_case: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
-        for row in &self.rows {
-            if row.allowances.named == 0 {
-                continue;
-            }
-            let held = by_case.entry(row.case.as_str()).or_default();
-            held.0 += row.allowances.fired();
-            held.1 += row.allowances.named;
-            held.2 += row.allowances.unfired.len();
-        }
-        by_case
-    }
-
     /// How many of the report's rows were answered from a chip that is not the oracle's: a carried
     /// measurement taken on a machine this round cannot re-record on.
     pub fn carried_from_another_chip(&self) -> BTreeMap<&str, usize> {
@@ -303,6 +337,7 @@ impl Report {
             out.push_str(&format!("  {:<14} {}\n", "errors", self.errors.len()));
         }
         out.push_str(&self.allowances_section());
+        out.push_str(&self.uses_section());
         let carried = self.carried_from_another_chip();
         if !carried.is_empty() {
             out.push_str("\ncarried from another chip\n");
@@ -402,12 +437,46 @@ impl Report {
                  did not need rather than claims nothing stands behind\n"
             ));
         }
-        out.push_str("  by case, fired of named:\n");
-        for (case, (fired, named, never)) in self.allowances_by_case() {
-            if never == 0 {
+        out
+    }
+
+    /// What each row used of its case's allowances, a line a row: those of one bound and one
+    /// justification together, how many of them the run needed, and the largest difference they let
+    /// through in the bound's own measure; where it needed none, the first one's path. A bound every
+    /// venue stays far under, or never needs, is wider than its case has a reason for.
+    pub fn uses_section(&self) -> String {
+        let mut out = String::new();
+        for row in &self.rows {
+            let mut groups: Vec<(String, Vec<&Used>)> = Vec::new();
+            for used in &row.allowances.used {
+                let words = format!("{} by {}", used.how.describe(), used.justified_by);
+                match groups.iter_mut().find(|(held, _)| *held == words) {
+                    Some((_, held)) => held.push(used),
+                    None => groups.push((words, vec![used])),
+                }
+            }
+            if groups.is_empty() {
                 continue;
             }
-            out.push_str(&format!("    {case:<44} {fired} of {named}\n"));
+            let groups: Vec<String> = (groups.into_iter())
+                .map(|(words, held)| {
+                    let used = held.iter().filter(|used| used.count > 0);
+                    let count = used.clone().count();
+                    let largest = used.filter_map(|used| used.largest).reduce(f64::max);
+                    let most = match largest {
+                        Some(largest) => format!(", at most {largest}"),
+                        None if count == 0 => format!(", the first at {}", held[0].path),
+                        None => String::new(),
+                    };
+                    format!("{words}: {count} of {} used{most}", held.len())
+                })
+                .collect();
+            let device = &row.venue.device;
+            out.push_str(&format!(
+                "allowed: {} on {device}: {}\n",
+                row.case,
+                groups.join("; ")
+            ));
         }
         out
     }
@@ -449,14 +518,6 @@ impl Report {
         }
         out
     }
-}
-
-/// Whether `verdict` is one the suite's own tests may let stand, with its words for a failure.
-pub fn must_hold(verdict: &Verdict) -> Result<(), String> {
-    if verdict.is_compliant() {
-        return Ok(());
-    }
-    Err(verdict.to_string())
 }
 
 /// The device's native notes ([`crate::replay::NATIVE_NOTES`]) `row`'s own run announced, by code.

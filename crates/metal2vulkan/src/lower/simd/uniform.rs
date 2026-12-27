@@ -20,8 +20,9 @@
 //!   with a `poison` lane;
 //! - a load, unless it reads `constant` memory through a uniform pointer (Metal's `constant`
 //!   address space is not written while a dispatch runs, so every invocation reads the same
-//!   value); device, threadgroup, and thread memory may be written by other invocations or hold
-//!   per-invocation data;
+//!   value), or an element of an argument's array of texture or sampler handles; device,
+//!   threadgroup, and thread memory may be written by other invocations or hold per-invocation
+//!   data;
 //! - allocas, atomics, and calls, except the per-invocation arithmetic families (`air` math,
 //!   conversions, packing, `bool` vector votes, the simdgroup width, and the `llvm` numeric
 //!   intrinsics), whose result is divergent only when an operand is;
@@ -45,19 +46,11 @@
 //! condition is divergent makes its latch, header, and every header phi divergent, so a value
 //! that depends on the iteration count is divergent where the loop is left.
 //!
-//! **Simdgroups** ([`Among::Simdgroup`]). The same analysis among the threads of one simdgroup: its
-//! index in the threadgroup is uniform, and so is the result of a simdgroup reduction, vote,
-//! ballot, active mask, or broadcast of the first active lane or of a uniform lane, which every
-//! active thread of one execution receives alike, in a block every thread of the simdgroup runs
-//! together. In a divergent block threads may hold the results of different executions (some
-//! threads run it, or a loop's threads leave it after different iterations and each keeps its last
-//! result), so there the result is divergent; it turns divergent when its block does.
-//!
 //! **The barrier contract** ([`Uniformity::under_barriers`]). Metal requires every thread of a
 //! barrier's scope to execute it, the same number of times; a program that does not is undefined.
 //! Taking that contract, a block holding a barrier whose execution scope covers the invocations
 //! related (a threadgroup barrier, which includes a simdgroup barrier the kernel lowers as one,
-//! `lower::sync::barrier::workgroup_scope`; for a simdgroup, a simdgroup barrier too) is never
+//! `lower::sync::barrier::workgroup_scope`) is never
 //! divergent, and neither is a block in no loop that dominates such a block in no loop and that
 //! the barrier block post-dominates: each runs at most once per thread, and exactly when the other
 //! does.
@@ -72,14 +65,22 @@
 //! divergent. A simdgroup's collective operations are divergent there, as for a workgroup: the
 //! vertices of one primitive may run in different simdgroups.
 //!
+//! **Quads** ([`Among::Quad`]). The same analysis among the four invocations of a fragment
+//! function's quad, helpers included: a quad lies in one primitive of one draw, so a flat input,
+//! `[[primitive_id]]`, `[[front_facing]]`, the target's array index, the viewport's index and the
+//! amplification are uniform, and every other stage input and pixel builtin is divergent. Where the
+//! function writes nothing but its own thread memory and textures, a plain load of device memory
+//! through a uniform pointer is uniform too: only another draw or command could change what it
+//! reads, and Metal gives a program no order with one while the draw runs.
+//!
 //! The analysis is one worklist over instructions and blocks, each of which turns divergent at
 //! most once; its memory is charged to the meter.
 
-use crate::air::abi::{Builtin, ParamRole};
-use crate::air::intrinsics::{AirIntrinsic, GroupOp, GroupScope, LlvmIntrinsic, Sync, ThreadScope};
+use crate::air::abi::{Builtin, Interpolation, ParamBinding, ParamRole};
+use crate::air::intrinsics::{AirIntrinsic, LlvmIntrinsic, Sync, ThreadScope};
 use crate::air::ir::{
     AddrSpace, BlockId, Body, Callee, Const, ConstId, Idx, Inst, InstId, InstKind, Type, TypeId,
-    Value,
+    Users, Value,
 };
 use crate::air::Entry;
 use crate::budget::Meter;
@@ -128,24 +129,25 @@ impl Uniformity {
 /// acyclic; the depth is bounded by the type nesting.
 fn const_divergent(e: &Entry, c: ConstId) -> bool {
     let consts = e.module.consts();
-    let mut stack = vec![c];
-    while let Some(c) = stack.pop() {
+    // Only an aggregate or an expression has members to visit after itself.
+    let (mut next, mut stack) = (Some(c), Vec::new());
+    while let Some(c) = next {
         match consts.get(c).map(|k| &k.value) {
             Some(Const::Undef | Const::Poison) | None => return true,
             Some(v) => stack.extend(v.children().iter().copied()),
         }
+        next = stack.pop();
     }
     false
 }
 
-/// The invocations a [`Uniformity`] relates: those of one workgroup, those of one simdgroup
-/// (the 32 consecutive linear threads `[32k, 32k + 32)`), or a vertex function's that write the
-/// vertices of one primitive.
+/// The invocations a [`Uniformity`] relates: those of one workgroup, a vertex function's that
+/// write the vertices of one primitive, or a fragment function's of one quad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Among {
     Workgroup,
-    Simdgroup,
     Primitive,
+    Quad,
 }
 
 /// The most lanes of a vector the analysis tracks lane by lane (the module docs, "Lanes"); a
@@ -167,9 +169,6 @@ fn lane_bits(n: u32) -> u8 {
 
 /// Whether the dispatch builtin `b` may differ between the invocations `among` relates.
 fn per_invocation(b: &Builtin, among: Among) -> bool {
-    if among == Among::Simdgroup && *b == Builtin::SimdgroupIndexInThreadgroup {
-        return false;
-    }
     // The vertices of one primitive share their instance, patch and amplification.
     if among == Among::Primitive {
         return !matches!(
@@ -180,6 +179,17 @@ fn per_invocation(b: &Builtin, among: Among) -> bool {
                 | Builtin::AmplificationId
                 | Builtin::AmplificationCount
                 | Builtin::PatchId
+        );
+    }
+    if among == Among::Quad {
+        return !matches!(
+            b,
+            Builtin::PrimitiveId
+                | Builtin::FrontFacing
+                | Builtin::RenderTargetArrayIndex
+                | Builtin::ViewportArrayIndex
+                | Builtin::AmplificationId
+                | Builtin::AmplificationCount
         );
     }
     !matches!(
@@ -193,6 +203,7 @@ fn per_invocation(b: &Builtin, among: Among) -> bool {
             | Builtin::QuadgroupsPerThreadgroup
             | Builtin::DispatchThreadsPerThreadgroup
             | Builtin::DispatchSimdgroupsPerThreadgroup
+            | Builtin::DispatchQuadgroupsPerThreadgroup
     )
 }
 
@@ -200,6 +211,9 @@ fn per_invocation(b: &Builtin, among: Among) -> bool {
 fn divergent_role(r: &ParamRole, among: Among) -> bool {
     match r {
         ParamRole::Builtin(b) => per_invocation(b, among),
+        ParamRole::FragmentInput(v) => {
+            !(among == Among::Quad && v.interpolation == Interpolation::Flat)
+        }
         ParamRole::Buffer(_)
         | ParamRole::ArgumentBuffer(_)
         | ParamRole::Threadgroup(_)
@@ -214,38 +228,6 @@ fn divergent_role(r: &ParamRole, among: Among) -> bool {
     }
 }
 
-/// Whether a call's result is one value for every active thread of a simdgroup whatever its
-/// operands (a reduction, vote, ballot, the active mask, or a broadcast of the first active lane);
-/// a broadcast of a lane is when its lane operand is uniform.
-fn simdgroup_collective(callee: &Callee) -> Option<bool> {
-    let Callee::Air {
-        op: AirIntrinsic::Group(g),
-        ..
-    } = callee
-    else {
-        return None;
-    };
-    if g.scope != GroupScope::Simdgroup {
-        return None;
-    }
-    match g.op {
-        GroupOp::BroadcastFirst
-        | GroupOp::Sum
-        | GroupOp::Product
-        | GroupOp::Min
-        | GroupOp::Max
-        | GroupOp::And
-        | GroupOp::Or
-        | GroupOp::Xor
-        | GroupOp::All
-        | GroupOp::Any
-        | GroupOp::Ballot
-        | GroupOp::ActiveThreadsMask => Some(false),
-        GroupOp::Broadcast => Some(true),
-        _ => None,
-    }
-}
-
 /// Whether a call's result depends only on its operands (so it is divergent only when one is).
 fn per_invocation_arithmetic(callee: &Callee) -> bool {
     match callee {
@@ -254,20 +236,53 @@ fn per_invocation_arithmetic(callee: &Callee) -> bool {
             AirIntrinsic::Math(_)
                 | AirIntrinsic::Convert(_)
                 | AirIntrinsic::Pack(_)
+                | AirIntrinsic::Interleave(_)
                 | AirIntrinsic::BoolReduce(_)
-                | AirIntrinsic::SimdgroupSize(_)
         ),
         Callee::Llvm { op, .. } => matches!(
             op,
             LlvmIntrinsic::Float { .. }
                 | LlvmIntrinsic::Int { .. }
                 | LlvmIntrinsic::NarrowInt { .. }
+                | LlvmIntrinsic::Overflowing { .. }
                 | LlvmIntrinsic::Abs { .. }
                 | LlvmIntrinsic::Cttz { .. }
                 | LlvmIntrinsic::Ctlz { .. }
         ),
         _ => false,
     }
+}
+
+/// Whether `body` writes no memory but thread memory and textures: it holds no other store, no
+/// atomic and no call that could make one.
+fn writes_no_buffer(e: &Entry, body: &Body) -> bool {
+    body.insts.values().all(|inst| match &inst.kind {
+        InstKind::Store { ptr, .. } => {
+            let ty = e.module.value_ty(e.func, *ptr);
+            matches!(
+                ty.and_then(|t| e.module.types().get(t)),
+                Some(Type::Ptr {
+                    space: AddrSpace::Thread
+                })
+            )
+        }
+        InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. } => false,
+        InstKind::Call(call) => {
+            per_invocation_arithmetic(&call.callee)
+                || matches!(
+                    &call.callee,
+                    Callee::Air {
+                        op: AirIntrinsic::Texture(_)
+                            | AirIntrinsic::Sampler(_)
+                            | AirIntrinsic::Derivative(_)
+                            | AirIntrinsic::Fragment(_)
+                            | AirIntrinsic::Interpolate(_),
+                        ..
+                    }
+                )
+        }
+        _ => true,
+    })
 }
 
 /// One item of the worklist.
@@ -282,7 +297,6 @@ enum Item {
 struct State<'a> {
     e: &'a Entry,
     body: &'a Body,
-    among: Among,
     /// By parameter and by instruction: the divergent lanes (the module docs, "Lanes").
     args: Vec<u8>,
     insts: Vec<u8>,
@@ -291,9 +305,10 @@ struct State<'a> {
     pinned: Vec<bool>,
     /// The block of each instruction.
     home: Vec<u32>,
-    /// The users of each instruction, as a CSR table: `users[start[i]..start[i + 1]]`.
-    start: Vec<u32>,
-    users: Vec<InstId>,
+    users: Users,
+    /// Device memory holds, while the related invocations run, what it held before
+    /// ([`Among::Quad`] of a function that [`writes_no_buffer`]).
+    still: bool,
     /// Blocks whose branch region was already marked.
     marked: Vec<bool>,
     work: Vec<Item>,
@@ -331,14 +346,8 @@ impl State<'_> {
 
     /// The constant index `v`, where it is one below [`LANES`].
     fn lane_index(&self, v: Value) -> Option<u32> {
-        let Value::Const(c) = v else {
-            return None;
-        };
-        match self.e.module.consts().get(c).map(|k| &k.value) {
-            Some(Const::Int(k)) if *k < u64::from(LANES) => u32::try_from(*k).ok(),
-            Some(Const::Null) => Some(0),
-            _ => None,
-        }
+        let k = self.e.module.int(v).filter(|&k| k < u64::from(LANES))?;
+        u32::try_from(k).ok()
     }
 
     /// The divergent lanes of a lane-wise operation's operand `v` in a result of `n` lanes: its
@@ -419,11 +428,6 @@ impl State<'_> {
         self.blocks.get(b.raw() as usize).copied().unwrap_or(true)
     }
 
-    /// The block of instruction `i`.
-    fn home_block(&self, i: InstId) -> BlockId {
-        BlockId::new(self.home.get(i.index()).copied().unwrap_or(u32::MAX))
-    }
-
     fn any_operand(&self, kind: &InstKind) -> bool {
         let mut any = false;
         kind.for_each_value(|v| any |= self.value_divergent(v));
@@ -435,6 +439,28 @@ impl State<'_> {
         match self.e.module.types().get(ty)? {
             Type::Ptr { space } => Some(*space),
             _ => None,
+        }
+    }
+
+    /// Whether `ptr` steps from a parameter that holds an array of texture or sampler handles,
+    /// which the API fills before the function runs and no invocation writes.
+    fn in_handle_table(&self, mut ptr: Value) -> bool {
+        loop {
+            match ptr {
+                Value::Arg(a) => {
+                    let of = |b: &&ParamBinding| b.param as usize == a.index();
+                    let role = self.e.ep.params.iter().find(of).map(|b| &b.role);
+                    return matches!(
+                        role,
+                        Some(ParamRole::Texture(_) | ParamRole::Sampler { .. })
+                    );
+                }
+                Value::Inst(i) => match self.body.insts.get(i).map(|inst| &inst.kind) {
+                    Some(InstKind::Gep { base, .. }) => ptr = *base,
+                    _ => return false,
+                },
+                Value::Const(_) => return false,
+            }
         }
     }
 
@@ -457,14 +483,14 @@ impl State<'_> {
                 };
             }
         }
-        match self.eval_whole(i, inst) {
+        match self.eval_whole(inst) {
             true => ALL,
             false => 0,
         }
     }
 
-    /// Whether instruction `i`, `inst`, is divergent as a whole under the current facts.
-    fn eval_whole(&self, i: InstId, inst: &Inst) -> bool {
+    /// Whether `inst` is divergent as a whole under the current facts.
+    fn eval_whole(&self, inst: &Inst) -> bool {
         match &inst.kind {
             InstKind::Phi { incoming, .. } => incoming
                 .iter()
@@ -477,18 +503,18 @@ impl State<'_> {
             } => {
                 *volatile
                     || atomic.is_some()
-                    || self.ptr_space(*ptr) != Some(AddrSpace::Constant)
+                    || !match self.ptr_space(*ptr) {
+                        Some(AddrSpace::Constant) => true,
+                        Some(AddrSpace::Device) => self.still,
+                        _ => self.in_handle_table(*ptr),
+                    }
                     || self.value_divergent(*ptr)
             }
             InstKind::Alloca { .. } | InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. } => true,
             InstKind::ShuffleVector { mask, .. } if mask.iter().any(Option::is_none) => true,
-            InstKind::Call(call) => match simdgroup_collective(&call.callee) {
-                Some(by_lane) if self.among == Among::Simdgroup => {
-                    self.block_divergent(self.home_block(i))
-                        || (by_lane && call.args.get(1).is_none_or(|&l| self.value_divergent(l)))
-                }
-                _ => !per_invocation_arithmetic(&call.callee) || self.any_operand(&inst.kind),
-            },
+            InstKind::Call(call) => {
+                !per_invocation_arithmetic(&call.callee) || self.any_operand(&inst.kind)
+            }
             kind => self.any_operand(kind),
         }
     }
@@ -516,27 +542,21 @@ impl State<'_> {
             Some(done) if !*done => *done = true,
             _ => return Ok(()),
         }
-        let stop = pdom.ipdom(a);
         let succs: Vec<BlockId> = self.body.successors(a).collect();
         for s in succs {
-            let mut x = Some(s);
-            while let Some(b) = x {
-                if Some(b) == stop {
-                    break;
-                }
+            for b in pdom.decided(a, s) {
                 m.tick(1)?;
                 self.set_block(b);
-                x = pdom.ipdom(b);
             }
         }
         Ok(())
     }
+}
 
-    fn users(&self, i: InstId) -> &[InstId] {
-        let at = |k: usize| self.start.get(k).copied().unwrap_or(0) as usize;
-        let (lo, hi) = (at(i.index()), at(i.index() + 1));
-        self.users.get(lo..hi).unwrap_or(&[])
-    }
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the analyses among a primitive's vertices this thread has run.
+    pub(crate) static PRIMITIVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl Uniformity {
@@ -556,22 +576,26 @@ impl Uniformity {
         uniform: &[u32],
         m: &mut Meter,
     ) -> Result<Uniformity, Error> {
+        #[cfg(test)]
+        PRIMITIVES.set(PRIMITIVES.get() + 1);
         Uniformity::analyze(e, body, Among::Primitive, None, uniform, m)
     }
 
-    /// The uniformity of the blocks of `e`'s entry body among the invocations `among` relates,
-    /// taking the barrier contract (see the module documentation; `loops` is the loop forest of
-    /// `e`'s CFG). For a simdgroup, its index in the threadgroup and the results of its
-    /// collective operations (reductions, votes, ballots, the active mask, and broadcasts of a
-    /// uniform lane) are uniform too.
+    /// The uniformity of the blocks and values of fragment function `e`'s entry body among the
+    /// invocations of one quad ([`Among::Quad`]).
+    pub fn among_quad(e: &Entry, body: &Body, m: &mut Meter) -> Result<Uniformity, Error> {
+        Uniformity::analyze(e, body, Among::Quad, None, &[], m)
+    }
+
+    /// [`Uniformity::of`], taking the barrier contract (see the module documentation; `loops` is
+    /// the loop forest of `e`'s CFG).
     pub fn under_barriers(
         e: &Entry,
         body: &Body,
-        among: Among,
         loops: &LoopForest<BlockId>,
         m: &mut Meter,
     ) -> Result<Uniformity, Error> {
-        Uniformity::analyze(e, body, among, Some(loops), &[], m)
+        Uniformity::analyze(e, body, Among::Workgroup, Some(loops), &[], m)
     }
 
     /// The analysis among `among`, with the barrier contract where `contract` gives the loop
@@ -586,28 +610,23 @@ impl Uniformity {
     ) -> Result<Uniformity, Error> {
         let n = body.insts.len();
         let nb = body.blocks.len();
-        // The users table, the per-instruction flags, homes, and worklist items, and the
-        // per-block flags and worklist items (each instruction and block turns divergent once; a
-        // simdgroup collective is queued once more when its block does; the users of a tracked
-        // vector are queued once more per lane it turns divergent in after its first).
+        let users = Users::of(body, m)?;
+        let table = users.ledger_bytes();
+        // The per-instruction homes and worklist items, and the per-block flags and worklist items
+        // (each instruction and block turns divergent once; the users of a tracked vector are
+        // queued once more per lane it turns divergent in after its first).
         let types = e.module.types();
         let vector = |d: InstId| {
             body.insts.get(d).is_some_and(|inst| {
                 matches!(types.get(inst.ty), Some(Type::Vector { len, .. }) if *len <= LANES)
             })
         };
-        let (mut uses, mut vector_uses) = (0usize, 0usize);
-        for inst in body.insts.values() {
-            inst.kind.for_each_value(|v| {
-                if let Value::Inst(d) = v {
-                    uses += 1;
-                    vector_uses += usize::from(vector(d));
-                }
-            });
-        }
+        let vector_uses: usize = (body.insts.iter())
+            .filter(|&(d, _)| vector(d))
+            .map(|(d, _)| users.get(d).len())
+            .sum();
         let scratch = n
-            .saturating_mul(4 + 4 + 3 * 16)
-            .saturating_add(uses.saturating_mul(4))
+            .saturating_mul(4 + 3 * 16)
             .saturating_add(vector_uses.saturating_mul(16 * (LANES as usize - 1)))
             .saturating_add(nb.saturating_mul(2 + 16));
         // What the result keeps: the block, instruction, and argument flags.
@@ -616,16 +635,16 @@ impl Uniformity {
         let result = PostDomTree::compute(&e.cfg, m)
             .map_err(Error::from)
             .and_then(|pdom| {
-                let r = State::new(e, body, among, uniform, m)
-                    .and_then(|st| match contract {
-                        Some(loops) => st.pin(&pdom, loops, m),
-                        None => Ok(st),
-                    })
-                    .and_then(|st| st.run(&pdom, m));
+                let state = State::new((e, body, users), among, uniform);
+                let r = match contract {
+                    Some(loops) => state.pin(&pdom, loops, m),
+                    None => Ok(state),
+                }
+                .and_then(|st| st.run(&pdom, m));
                 m.release(pdom.ledger_bytes());
                 r
             });
-        m.release(scratch);
+        m.release(scratch.saturating_add(table));
         match result {
             Ok(u) => {
                 // The argument flags are by parameter, which may differ from the bound count.
@@ -643,12 +662,10 @@ impl Uniformity {
 
 impl<'a> State<'a> {
     fn new(
-        e: &'a Entry,
-        body: &'a Body,
+        (e, body, users): (&'a Entry, &'a Body, Users),
         among: Among,
         uniform: &[u32],
-        m: &mut Meter,
-    ) -> Result<State<'a>, Error> {
+    ) -> State<'a> {
         let n = body.insts.len();
         let nb = body.blocks.len();
         let params: Vec<TypeId> = e
@@ -685,52 +702,19 @@ impl<'a> State<'a> {
                 }
             }
         }
-        // Users, counted then placed.
-        let mut start = vec![0u32; n + 1];
-        for inst in body.insts.values() {
-            m.tick(1)?;
-            inst.kind.for_each_value(|v| {
-                if let Value::Inst(d) = v {
-                    if let Some(c) = start.get_mut(d.index() + 1) {
-                        *c += 1;
-                    }
-                }
-            });
-        }
-        for k in 1..start.len() {
-            let prev = start.get(k - 1).copied().unwrap_or(0);
-            if let Some(c) = start.get_mut(k) {
-                *c += prev;
-            }
-        }
-        let mut fill = start.clone();
-        let mut users = vec![InstId::new(0); start.last().copied().unwrap_or(0) as usize];
-        for (id, inst) in body.insts.iter() {
-            inst.kind.for_each_value(|v| {
-                if let Value::Inst(d) = v {
-                    if let Some(at) = fill.get_mut(d.index()) {
-                        if let Some(slot) = users.get_mut(*at as usize) {
-                            *slot = id;
-                        }
-                        *at += 1;
-                    }
-                }
-            });
-        }
-        Ok(State {
+        State {
             e,
             body,
-            among,
             args,
             insts: vec![0; n],
             blocks: vec![false; nb],
             pinned: Vec::new(),
             home,
-            start,
             users,
+            still: among == Among::Quad && writes_no_buffer(e, body),
             marked: vec![false; nb],
             work: Vec::new(),
-        })
+        }
     }
 
     /// Pin the blocks the barrier contract makes uniform (see the module documentation).
@@ -757,11 +741,7 @@ impl<'a> State<'a> {
                 else {
                     continue;
                 };
-                let covers = match workgroup_scope(*scope, *memory) {
-                    ThreadScope::Threadgroup => true,
-                    ThreadScope::Simdgroup => self.among == Among::Simdgroup,
-                    _ => false,
-                };
+                let covers = workgroup_scope(*scope, *memory) == ThreadScope::Threadgroup;
                 if let Some(p) = pinned.get_mut(b.index()).filter(|p| covers && !**p) {
                     *p = true;
                     m.grow(&mut barriers, 1)?;
@@ -831,28 +811,13 @@ impl<'a> State<'a> {
                         let a = BlockId::new(self.home.get(i.index()).copied().unwrap_or(0));
                         self.mark_region(a, pdom, m)?;
                     }
-                    let us: Vec<InstId> = self.users(i).to_vec();
-                    self.work.extend(us.into_iter().map(Item::Inst));
+                    let users = self.users.get(i);
+                    self.work.extend(users.iter().copied().map(Item::Inst));
                 }
                 Item::Block(b) => {
                     // Its branch is divergent wherever it leads, and its successors' phis are
                     // entered from a divergent block.
                     self.mark_region(b, pdom, m)?;
-                    // Its simdgroup collectives' threads may hold different executions' results.
-                    if self.among == Among::Simdgroup {
-                        if let Some(block) = body.blocks.get(b) {
-                            for id in block.inst_ids() {
-                                m.tick(1)?;
-                                let collective = matches!(
-                                    body.insts.get(id).map(|i| &i.kind),
-                                    Some(InstKind::Call(c)) if simdgroup_collective(&c.callee).is_some()
-                                );
-                                if collective {
-                                    self.work.push(Item::Inst(id));
-                                }
-                            }
-                        }
-                    }
                     let succs: Vec<BlockId> = body.successors(b).collect();
                     for s in succs {
                         let Some(block) = body.blocks.get(s) else {

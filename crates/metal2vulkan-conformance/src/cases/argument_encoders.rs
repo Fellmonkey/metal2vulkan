@@ -62,16 +62,19 @@
 //! tolerance. An intermediate byte would have put the 8-bit-to-float conversion in the answer,
 //! which is a different question and one `pixel_samplers` already asks with the notice it needs.
 
+use crate::allowance::Allowance;
 use crate::argument_encoders::{
     changed_node, changed_words, ArgumentDescriptorSpec, ArgumentWrite, ARGUMENT_WORD, BLANK,
 };
 use crate::case::{
-    call, made, Abort, Bindings, Case, Failure, Handle, Input, MetalSource, SamplerSpec, Side,
-    TextureRole, TextureSpec,
+    call, made, Abort, Bindings, Case, Handle, Input, MetalSource, SamplerSpec, Side, TextureRole,
+    TextureSpec,
 };
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::degradation::Degradation;
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
-use crate::transcript::{ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value};
+use crate::replay::notice_allowance;
+use crate::transcript::{ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::{DataType, PixelFormat, SamplerAddressMode, SamplerMinMagFilter};
 
 /// The fixture whose kernel takes a texture and a sampler in an argument buffer. The same one
@@ -423,20 +426,7 @@ impl ArgumentEncoderCase {
     /// The layout of the words the kernel wrote: one row a thread, four floats each, so a diff
     /// names the texel whose sample moved and the channel inside it.
     fn output_layout(&self) -> ByteLayout {
-        ByteLayout {
-            region: Region::Buffer {
-                offset: 0,
-                length: u64::from(THREADS) * 16,
-            },
-            element: Element::F32,
-            row_offset: 0,
-            row_elements: 4,
-            row_pitch: 16,
-            rows: THREADS,
-            image_pitch: THREADS * 16,
-            images: 1,
-            gaps: Gaps::Ignored,
-        }
+        ByteLayout::rows(THREADS, Element::F32, 4, 16, Gaps::Ignored)
     }
 }
 
@@ -449,31 +439,24 @@ impl Case for ArgumentEncoderCase {
         MetalSource::Run
     }
 
+    /// The note of a dispatched function that samples through a sampler it reads from the argument
+    /// buffer, whose state it does not know where it is made.
+    fn allowances(&self) -> Vec<Allowance> {
+        let sampled = Degradation::ArgumentPixelSamplerScaling.code();
+        (self.dispatches.then(|| notice_allowance(sampled)))
+            .into_iter()
+            .collect()
+    }
+
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.fixture();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{FIXTURE}{extension}"),
-                    entry: ENTRY.to_owned(),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&[ENTRY])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = self.fixture();
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             Input::bytes("texture", &texels()),
             Input::bytes("buffer:coordinates", &coordinates()),
             Input::bytes("sampler", &self.sampler().words()),
@@ -481,7 +464,7 @@ impl Case for ArgumentEncoderCase {
             // writes them, which is what makes "this word changed" a question with an answer.
             Input::bytes("buffer:output", &vec![BLANK; BUFFER_BYTES]),
             Input::bytes("buffer:arguments", &vec![BLANK; BUFFER_BYTES]),
-        ];
+        ]);
         let mut layout = Vec::new();
         match &self.layout {
             Layout::Function(index) => {
@@ -525,16 +508,7 @@ impl Case for ArgumentEncoderCase {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let stop = |at: &str, why: String| Abort {
-            at: at.to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        };
-        let loaded = self
-            .fixture()
-            .loaded()
-            .map_err(|why| stop(site::LIBRARY, why))?;
-
-        let library = made(sites, site::LIBRARY, side.library(&loaded.source()))?;
+        let library = self.fixture().library(side, sites, site::LIBRARY)?;
         let pipeline = made(sites, site::PIPELINE, side.compute_pipeline(library, ENTRY))?;
         let texture = made(
             sites,

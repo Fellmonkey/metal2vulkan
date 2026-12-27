@@ -49,6 +49,7 @@
 
 use super::{instruction, split_top_level};
 use crate::air::reflect::{ShaderInterface, ShaderStage};
+use crate::air::text::value_name;
 use crate::requirement::ToolingRequirement;
 use metal2vulkan_air::intrinsics::{AirIntrinsic, ImageDim, ImageShape, TexOp, TexRole, Texture};
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,14 +111,14 @@ pub fn samples_with_min_lod_clamp(source_ll: &str, entry: &str) -> bool {
 }
 
 /// The instruction texts of each function `source_ll` defines, by name.
-pub(super) fn function_bodies(source_ll: &str) -> BTreeMap<&str, Vec<&str>> {
+fn function_bodies(source_ll: &str) -> BTreeMap<&str, Vec<&str>> {
     let mut bodies = BTreeMap::new();
     let mut current = None::<(&str, Vec<&str>)>;
     for line in source_ll.lines() {
         if let Some(define) = line.strip_prefix("define ") {
             current = define
                 .find('@')
-                .and_then(|at| global_name(&define[at + 1..]))
+                .and_then(|at| value_name(&define[at + 1..]))
                 .map(|(name, _)| (name, Vec::new()));
         } else if line.starts_with('}') {
             if let Some((name, body)) = current.take() {
@@ -135,23 +136,13 @@ pub(super) fn function_bodies(source_ll: &str) -> BTreeMap<&str, Vec<&str>> {
 /// The function a call instruction's text names directly (`call ... @f(...)`); `None` for any
 /// other instruction and for a call through a pointer (`call ... %f(...)`). The callee is the
 /// first named value directly followed by the operand list: a type's name (`%struct.t`) is not.
-pub(super) fn direct_callee(text: &str) -> Option<&str> {
-    direct_call(text).map(|(name, _)| name)
-}
-
-/// The function a call instruction's text names directly ([`direct_callee`]) and its operands, as
-/// [`operand_list`] splits them; `None` for any other instruction, for a call through a pointer,
-/// and for a call whose operand list does not close.
-pub(super) fn direct_call(text: &str) -> Option<(&str, Vec<&str>)> {
+fn direct_callee(text: &str) -> Option<&str> {
     let mut rest = &text[text.find("call ")? + "call ".len()..];
     loop {
         let at = rest.find(['@', '%'])?;
-        let (name, after) = global_name(&rest[at + 1..])?;
-        if let Some(arguments) = after.strip_prefix('(') {
-            if rest.as_bytes()[at] != b'@' {
-                return None;
-            }
-            return Some((name, operand_list(arguments)?));
+        let (name, after) = value_name(&rest[at + 1..])?;
+        if after.starts_with('(') {
+            return (rest.as_bytes()[at] == b'@').then_some(name);
         }
         rest = after;
     }
@@ -159,7 +150,7 @@ pub(super) fn direct_call(text: &str) -> Option<(&str, Vec<&str>)> {
 
 /// The operands of the list `arguments` opens (the text after its `(`), split at its top level,
 /// up to the `)` that closes it; `None` when none does.
-pub(super) fn operand_list(arguments: &str) -> Option<Vec<&str>> {
+fn operand_list(arguments: &str) -> Option<Vec<&str>> {
     let mut depth = 0usize;
     let end = arguments.char_indices().find_map(|(index, ch)| match ch {
         '(' => {
@@ -174,18 +165,6 @@ pub(super) fn operand_list(arguments: &str) -> Option<Vec<&str>> {
         _ => None,
     })?;
     Some(split_top_level(&arguments[..end]))
-}
-
-/// The name at the start of `text` (after its sigil), quoted or not, and the text after it.
-pub(super) fn global_name(text: &str) -> Option<(&str, &str)> {
-    if let Some(quoted) = text.strip_prefix('"') {
-        let end = quoted.find('"')?;
-        return Some((&quoted[..end], &quoted[end + 1..]));
-    }
-    let end = text
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '$' | '-')))
-        .unwrap_or(text.len());
-    Some((&text[..end], &text[end..]))
 }
 
 /// Whether Metal's refusal was measured for `texture`'s operation and shape: a sample (not one with
@@ -452,7 +431,7 @@ mod tests {
             .filter(|row| row.label == "public/engine/sampling_completion.ll")
         {
             assert_eq!(
-                crate::triage::classify_summary(row)
+                crate::triage::classify(row)
                     .unwrap()
                     .tooling_requirements
                     .contains(&ToolingRequirement::KernelMinLodClamp),
@@ -466,7 +445,7 @@ mod tests {
             .iter()
             .find(|row| row.label == "public/engine/a2_kernel_lod_filter.ll")
             .unwrap();
-        assert!(crate::triage::classify_summary(row)
+        assert!(crate::triage::classify(row)
             .unwrap()
             .tooling_requirements
             .contains(&ToolingRequirement::KernelMinLodClamp));
@@ -565,7 +544,7 @@ mod tests {
              addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)\n",
         );
         assert!(samples_with_min_lod_clamp(&row.air_ll, &row.entry));
-        let triage = crate::triage::classify_summary(&row).unwrap();
+        let triage = crate::triage::classify(&row).unwrap();
         assert!(
             triage.tile_function,
             "the product reflects the tile function"

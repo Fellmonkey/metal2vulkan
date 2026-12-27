@@ -22,11 +22,13 @@ enum Move {
     DeviceStruct,
     /// The rows of [`Move::ConstantRows`] stored whole into `out`.
     DeviceRows,
+    /// 65 loads of the rows and their stores: 520 members in all.
+    ManyRows,
     /// A volatile load of the rows.
     Volatile,
     /// `load { ptr addrspace(1), i32 }` from the constant buffer, its `i32` stored to `out`.
     PointerStruct,
-    /// `load [300 x float]` from the constant buffer, element 7 stored to `out`.
+    /// `load [2100 x float]` from the constant buffer, element 7 stored to `out`.
     Wide,
     /// `store [2 x i32] [7, 7]` into a threadgroup array, loaded back whole, element 1 stored to
     /// `out`.
@@ -38,7 +40,7 @@ enum Move {
     StackVolatile,
     /// A `{ ptr addrspace(1), i32 }` stack allocation, zero-stored and loaded whole.
     StackPointer,
-    /// A `[300 x float]` stack allocation, zero-stored and loaded whole.
+    /// A `[2100 x float]` stack allocation, zero-stored and loaded whole.
     StackWide,
 }
 
@@ -60,7 +62,7 @@ fn moved(how: Move) -> Entry {
     let cst = m.ptr(AddrSpace::Constant);
     let dev = m.ptr(AddrSpace::Device);
     let with_ptr = m.struct_ty(&[dev, i32t]);
-    let wide = m.array(f32t, 300);
+    let wide = m.array(f32t, 2100);
     let sixteen = m.const_int(i64t, 16);
     let seven = m.const_int(i32t, 7);
     let two = m.const_int(i16t, 2);
@@ -116,13 +118,7 @@ fn moved(how: Move) -> Entry {
         )
     };
     let store_as = |f: &mut FunctionBuilder<'_>, val: Value, align: u64| {
-        f.push_void(InstKind::Store {
-            val,
-            ptr: arg(1),
-            align: Align::from_bytes(align),
-            volatile: false,
-            atomic: None,
-        });
+        f.push_void(InstKind::store(val, arg(1), Align::from_bytes(align)));
     };
     let extract = |f: &mut FunctionBuilder<'_>, ty: TypeId, agg: Value, i: u32| {
         f.push(
@@ -151,6 +147,12 @@ fn moved(how: Move) -> Entry {
         Move::DeviceRows => {
             let whole = load_as(&mut f, rows, at16, false);
             store_as(&mut f, whole, 16);
+        }
+        Move::ManyRows => {
+            for _ in 0..65 {
+                let whole = load_as(&mut f, rows, at16, false);
+                store_as(&mut f, whole, 16);
+            }
         }
         Move::DeviceStruct => {
             let a = f.push(
@@ -185,13 +187,7 @@ fn moved(how: Move) -> Entry {
             store_as(&mut f, x, 4);
         }
         Move::Threadgroup => {
-            f.push_void(InstKind::Store {
-                val: sevens,
-                ptr: tg_at,
-                align: Align::from_bytes(4),
-                volatile: false,
-                atomic: None,
-            });
+            f.push_void(InstKind::store(sevens, tg_at, Align::from_bytes(4)));
             let whole = load_as(&mut f, tg_ty, tg_at, false);
             let x = extract(&mut f, i32t, whole, 1);
             store_as(&mut f, x, 4);
@@ -207,21 +203,8 @@ fn moved(how: Move) -> Entry {
                 Move::StackWide => wide_zero,
                 _ => stack_zero,
             };
-            let slot = f.push(
-                m_thread,
-                InstKind::Alloca {
-                    ty,
-                    count: one,
-                    align: None,
-                },
-            );
-            f.push_void(InstKind::Store {
-                val: zero,
-                ptr: slot,
-                align: Align::from_bytes(8),
-                volatile: false,
-                atomic: None,
-            });
+            let slot = f.push(m_thread, InstKind::alloca(ty, one, None));
+            f.push_void(InstKind::store(zero, slot, Align::from_bytes(8)));
             {
                 let live = load_as(&mut f, i32t, arg(0), false);
                 let field1 = f.push(
@@ -233,13 +216,7 @@ fn moved(how: Move) -> Entry {
                         inbounds: true,
                     },
                 );
-                f.push_void(InstKind::Store {
-                    val: live,
-                    ptr: field1,
-                    align: Align::from_bytes(4),
-                    volatile: false,
-                    atomic: None,
-                });
+                f.push_void(InstKind::store(live, field1, Align::from_bytes(4)));
             }
             // The slot is 8-aligned (its zero store says so), and so is the whole load.
             let whole = f.push(
@@ -321,6 +298,15 @@ fn a_buffer_aggregate_store_is_its_members_stores() {
     assert_eq!(aligns(&text, "store "), [16; 4], "{text}");
 }
 
+/// The most members bounds one access: a body whose accesses hold more together has each split.
+#[test]
+fn every_access_of_many_is_split() {
+    let text = body_text(&moved(Move::ManyRows));
+    assert!(!text.contains("load %t"), "{text}");
+    assert_eq!(text.matches("= load <4 x float>").count(), 260, "{text}");
+    assert_eq!(aligns(&text, "store "), [16; 260], "{text}");
+}
+
 /// Threadgroup memory's aggregates are split as a buffer's are.
 #[test]
 fn a_threadgroup_aggregate_is_split() {
@@ -363,8 +349,19 @@ fn a_stack_aggregate_is_split() {
     assert_eq!(lines("insertvalue %t7 undef"), 1, "{text}");
 }
 
-/// A volatile access, an aggregate that holds a pointer, and one of more members than the split
-/// takes stay whole.
+/// A struct in a stack allocation that holds a pointer beside a number is its members' accesses too,
+/// and what each member's load reads is what was stored: nothing of the allocation is left.
+#[test]
+fn a_stack_aggregate_with_a_pointer_is_split() {
+    let text = body_text(&moved(Move::StackPointer));
+    assert!(!text.contains("alloca"), "{text}");
+    assert!(!text.contains("load %t"), "{text}");
+    assert_eq!(text.matches("= load i32, %a0").count(), 1, "{text}");
+    assert_eq!(aligns(&text, "store "), [4], "{text}");
+}
+
+/// A volatile access, a buffer's aggregate that holds a pointer, and one of more members than the
+/// split takes stay whole.
 #[test]
 fn what_is_not_split_stays_whole() {
     for (how, whole) in [
@@ -372,11 +369,56 @@ fn what_is_not_split_stays_whole() {
         (Move::PointerStruct, "load %t5"),
         (Move::Wide, "load %t5"),
         (Move::StackVolatile, "load volatile %t7"),
-        (Move::StackPointer, "= load %t"),
         (Move::StackWide, "= load %t"),
     ] {
         let text = body_text(&moved(how));
         assert!(text.contains(whole), "{how:?}: {text}");
         assert!(!text.contains("insertvalue"), "{how:?}: {text}");
     }
+}
+
+/// `kernel k(constant i32 *in, device i32 *a, device i32 *b)` writing the word of one of two structs
+/// `{ device i32 *, i32 }`, of `a` and 1 or of `b` and 2 as `in[0]` decides, through its pointer: the
+/// choice of a struct is one of a pointer and one of a word.
+#[test]
+fn a_choice_between_structs_that_hold_a_pointer_is_one_between_each_member() {
+    let mut m = ModuleBuilder::new();
+    let (void, i1, i32t) = (m.void(), m.int(1), m.int(32));
+    let (cst, dev) = (m.ptr(AddrSpace::Constant), m.ptr(AddrSpace::Device));
+    let held = m.struct_ty(&[dev, i32t]);
+    let none = Value::Const(m.constant(held, Const::Poison));
+    let [zero, one, two] = [0, 1, 2].map(|k| m.const_int(i32t, k));
+    let fty = m.fn_ty(void, &[cst, dev, dev]);
+    let mut f = m.define("k", fty);
+    let word = load(&mut f, i32t, arg(0));
+    let which = f.push(i1, InstKind::icmp(IntPredicate::Ne, word, zero));
+    let mut of = |pointer, count| {
+        [(pointer, 0), (count, 1)]
+            .into_iter()
+            .fold(none, |agg, (val, k)| {
+                let indices = Box::new([k]);
+                f.push(held, InstKind::InsertValue { agg, val, indices })
+            })
+    };
+    let (a, b) = (of(arg(1), one), of(arg(2), two));
+    let agg = f.push(held, InstKind::select(which, a, b));
+    let [pointer, count] = [(dev, 0), (i32t, 1)].map(|(ty, k)| {
+        let indices = Box::new([k]);
+        f.push(ty, InstKind::ExtractValue { agg, indices })
+    });
+    store(&mut f, count, pointer);
+    f.ret(None);
+    let k = f.finish();
+    let module = m.finish().unwrap();
+    let params = vec![constant_buffer(0, 0), buffer(1, 1), buffer(2, 2)];
+    let abi = abi(vec![kernel(k, params)], vec![]);
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap();
+    let text = body_text(&e);
+    let selects: Vec<&str> = text.lines().filter(|l| l.contains("select")).collect();
+    assert_eq!(selects.len(), 2, "{text}");
+    assert!(selects.iter().all(|l| !l.contains('{')), "{text}");
+    assert!(
+        selects.iter().any(|l| l.contains("ptr addrspace(1)")),
+        "{text}"
+    );
 }

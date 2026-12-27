@@ -54,6 +54,9 @@ impl RtSide<'_> {
         Ok(match named {
             PassResource::Buffer(handle) => rt::Resource::Buffer(self.held(*handle)?),
             PassResource::Texture(handle) => rt::Resource::Texture(self.held_texture(*handle)?),
+            PassResource::Commands(handle) => {
+                rt::Resource::IndirectCommandBuffer(self.held_commands(*handle)?)
+            }
         })
     }
 
@@ -136,6 +139,15 @@ impl RtSide<'_> {
             ComputeStep::ImageblockSize { width, height } => {
                 (encoder.set_imageblock_size(*width, *height)).map_err(of_rt)
             }
+            ComputeStep::FunctionTable { table, index } => {
+                let table = (self.function_tables.get(table.0 as usize)).ok_or_else(|| {
+                    Failure::named("NoSuchHandle", format!("function table {}", table.0))
+                })?;
+                (encoder.set_visible_function_table(Some(table), *index)).map_err(of_rt)
+            }
+            ComputeStep::AccelerationStructure { .. } | ComputeStep::IntersectionTable { .. } => {
+                Err(Failure::unavailable(step.call()))
+            }
             ComputeStep::UseResource {
                 resource,
                 usage: bits,
@@ -175,6 +187,15 @@ impl RtSide<'_> {
             .map_err(of_rt),
             ComputeStep::DispatchThreads { grid, threads } => {
                 (encoder.dispatch_threads(*grid, *threads)).map_err(of_rt)
+            }
+            ComputeStep::ExecuteCommandsOfRange {
+                commands,
+                range,
+                offset,
+            } => {
+                let (commands, range) = (self.held_commands(*commands)?, self.held(*range)?);
+                (encoder.execute_commands_in_buffer_with_range(commands, range, *offset))
+                    .map_err(of_rt)
             }
             ComputeStep::BufferWithStride {
                 buffer,
@@ -218,11 +239,52 @@ impl RtSide<'_> {
                 });
                 Ok(())
             }
-            // Heaps: the runtime has no counterpart yet.
-            ComputeStep::UseHeap { .. } | ComputeStep::UseHeaps { .. } => {
-                Err(Failure::unavailable(step.call()))
+            ComputeStep::StageInRegionIndirect { buffer, offset } => (encoder
+                .set_stage_in_region_with_indirect_buffer(self.held(*buffer)?, *offset))
+            .map_err(of_rt),
+            ComputeStep::UseHeap { heap } => self.use_heap(encoder, *heap),
+            ComputeStep::WaitForFence { fence } => {
+                (encoder.wait_for_fence(self.held_fence(*fence)?)).map_err(of_rt)
+            }
+            ComputeStep::UpdateFence { fence } => {
+                (encoder.update_fence(self.held_fence(*fence)?)).map_err(of_rt)
+            }
+            ComputeStep::ExecuteCommands {
+                commands,
+                first,
+                count,
+            } => {
+                let range = super::states::command_range(*first, *count);
+                encoder
+                    .execute_commands_in_buffer(self.held_commands(*commands)?, range)
+                    .map_err(of_rt)
+            }
+            ComputeStep::UseHeaps { heaps } => {
+                (heaps.iter()).try_for_each(|heap| self.use_heap(encoder, *heap))
             }
         }
+    }
+
+    fn use_heap(&self, encoder: &mut rt::ComputeCommandEncoder, heap: Handle) -> Answer<()> {
+        (encoder.use_heap(self.held_heap(heap)?.range.block)).map_err(of_rt)
+    }
+
+    /// One compute encoder of `command_buffer` with `pass`'s steps, ended: what each step refused.
+    pub(super) fn encode_compute_pass(
+        &self,
+        command_buffer: &rt::CommandBuffer,
+        pass: &ComputePass<'_>,
+    ) -> Answer<Vec<Option<Failure>>> {
+        let mut encoder = (command_buffer.compute_command_encoder(match pass.dispatching {
+            Dispatching::Serial => rt::DispatchType::Serial,
+            Dispatching::Concurrent => rt::DispatchType::Concurrent,
+        }))
+        .map_err(of_rt)?;
+        let refused = (pass.steps.iter())
+            .map(|step| self.compute_step(&mut encoder, step).err())
+            .collect();
+        encoder.end_encoding();
+        Ok(refused)
     }
 
     /// One compute pass of `pass`'s steps in one command buffer, committed and waited for within
@@ -232,21 +294,13 @@ impl RtSide<'_> {
         pass: &ComputePass<'_>,
     ) -> Answer<ComputePassOutcome> {
         let command_buffer = self.queue()?.command_buffer().map_err(of_rt)?;
-        let mut encoder = (command_buffer.compute_command_encoder(match pass.dispatching {
-            Dispatching::Serial => rt::DispatchType::Serial,
-            Dispatching::Concurrent => rt::DispatchType::Concurrent,
-        }))
-        .map_err(of_rt)?;
-        let mut refused = Vec::with_capacity(pass.steps.len());
-        let mut set = Vec::new();
-        for step in pass.steps {
-            let answered = self.compute_step(&mut encoder, step);
-            if let (Ok(()), ComputeStep::Pipeline(state)) = (&answered, step) {
-                set.push(state.0 as usize);
-            }
-            refused.push(answered.err());
-        }
-        encoder.end_encoding();
+        let refused = self.encode_compute_pass(&command_buffer, pass)?;
+        let set: Vec<usize> = std::iter::zip(pass.steps, &refused)
+            .filter_map(|(step, refused)| match (step, refused) {
+                (ComputeStep::Pipeline(state), None) => Some(state.0 as usize),
+                _ => None,
+            })
+            .collect();
         command_buffer.commit().map_err(of_rt)?;
         self.dispatched.extend(set);
         let dispatch_type = Failure::named(

@@ -1,5 +1,5 @@
-//! Filtered samples of a `BGR10_XR_sRGB` texture, whose image holds `BGR10_XR`'s codes
-//! (`lower::texture::extended_unorm`), from its decoded texels.
+//! Filtered samples of a `BGR10_XR_sRGB` or `BGRA10_XR_sRGB` texture, whose image holds the linear
+//! twin's codes (`lower::texture::extended_unorm`), from its decoded texels.
 //!
 //! The device's filter of the image sums codes, which the sRGB transfer does not keep: Metal
 //! decodes each texel and filters the linear values. So a sample of a texture slot lowered for the
@@ -12,7 +12,8 @@
 //!   texture slot ([`reaches`]). A 1D, 3D or cube texture's sample keeps the device's filter of the
 //!   codes, as one through an anisotropic sampler does (`PrecisionNote::SrgbTexelDecode`): their
 //!   footprints are not built here. So does a sample through
-//!   a handle: a function that may reach the format so is lowered for every texture its handles
+//!   an argument buffer's sampler, whose word no draw holds to one value, and one through a handle:
+//!   a function that may reach the format so is lowered for every texture its handles
 //!   reach, and a driver compiles the routine again at each call. A site whose constexpr sampler
 //!   filters nothing is the device's sample alone.
 //! - **The sampler** is read as its word (`metal::sampler::SamplerWord`), a constexpr sampler's
@@ -77,9 +78,7 @@ use crate::spirv::ir::{
     Unrolling,
 };
 
-use super::bicubic::{
-    missing_routine, scalar, value, word_border_texel, word_field, word_tap, Bits, Tys,
-};
+use super::bicubic::{missing_routine, word_border_texel, word_field, word_tap, Bits, Tys};
 use super::chroma::Word;
 use super::{BindingKey, CombinedImage, Offset, SampleOp, Sampling, Source};
 use std::collections::BTreeSet;
@@ -312,10 +311,11 @@ pub(super) fn site(
 /// `srgb` (a `bool`) and [`decodes`] of `word`, which the function reads, by one range test: of the
 /// bits both tests read, `ANISOTROPIC` is the highest.
 fn decoding(fb: &mut FunctionBuilder<'_>, srgb: SValue, word: SValue) -> BResult<SValue> {
-    let t = Tys::new(fb)?;
-    let mask = u32s(fb, &t, FILTERS | SamplerWord::ANISOTROPIC)?;
-    let one = u32s(fb, &t, 1)?;
-    let last = u32s(fb, &t, SamplerWord::ANISOTROPIC - 1)?;
+    // The types every read of this file declares first, in their order.
+    Tys::new(fb)?;
+    let mask = fb.u32_value(FILTERS | SamplerWord::ANISOTROPIC)?;
+    let one = fb.u32_value(1)?;
+    let last = fb.u32_value(SamplerWord::ANISOTROPIC - 1)?;
     let bits = fb.binary(BinOp::BitwiseAnd, word, mask)?;
     let past = fb.binary(BinOp::ISub, bits, one)?;
     let filters = fb.binary(BinOp::ULessThan, past, last)?;
@@ -369,7 +369,7 @@ fn base_size(
     let parts = cx.extended_decode(fb, (key.texture, xr::BASE_SIZE, 2, 2), |cx, fb| {
         let t = Tys::new(fb)?;
         let (img, i) = super::emit::identity_image(cx, fb, key)?;
-        let none = u32s(fb, &t, 0)?;
+        let none = fb.u32_value(0)?;
         let size = level_size(fb, &t, (img, i.combined()), none)?.0;
         Ok(vec![size, inverse(fb, &t, size)?])
     })?;
@@ -418,16 +418,14 @@ fn filtered(
     s: &Sampling,
     (site, coord): (Site, SValue),
 ) -> BResult<SValue> {
-    let t = Tys::new(fb)?;
+    Tys::new(fb)?;
     let Some(key) = lowered(cx, s) else {
         return Err(cx.fail("a decoded filter of no slot"));
     };
-    let Some(identity) = cx.plan.families.sampler.identity.get(&key).copied() else {
-        return Err(cx.fail(format!("combined binding {key:?} has no identity sampling")));
-    };
+    let identity = super::emit::slot_sampling(cx, key.texture, key.compare)?;
     let (element, bits) = crate::lower::texture::identity_id(cx, fb, key.texture)?;
     let word = match super::chroma::sampler_word(cx, fb, s)? {
-        Word::Known(w) => u32s(fb, &t, w)?,
+        Word::Known(w) => fb.u32_value(w)?,
         Word::Read(w) => w,
     };
     let shape = |form| Shape {
@@ -539,7 +537,7 @@ fn define(
     mb: &mut ModuleBuilder,
     (shape, tys): &(Shape, Vec<TypeId>),
 ) -> BResult<FuncId> {
-    let f32_ = mb.ty(SType::Float { width: 32 })?;
+    let f32_ = mb.f32_ty()?;
     let len = match shape.form {
         Form::Common { .. } | Form::General(_) => 4,
         Form::At | Form::Gradients { .. } => 3,
@@ -569,12 +567,7 @@ fn define(
             let sampler = match shape.form {
                 Form::Common { use_, .. } => {
                     let sampler = next(cx)?;
-                    let samplers = cx.decl.families.sampler.identity.get(&use_).copied();
-                    let Some(samplers) = samplers else {
-                        return Err(
-                            cx.fail(format!("the sampler array of {use_:?} is not declared"))
-                        );
-                    };
+                    let samplers = super::sampler_array(cx, use_)?;
                     let base = fb_.module().global_value(samplers)?;
                     let at = fb_.access_chain(base, &[sampler])?;
                     Some(fb_.load(at, MemAccess::default())?)
@@ -629,15 +622,15 @@ fn levels(
     (img, word): (SValue, SValue),
     level: SValue,
 ) -> BResult<SValue> {
-    let zero = f32s(fb, t, 0.0)?;
-    let one = f32s(fb, t, 1.0)?;
+    let zero = fb.f32_value(0.0)?;
+    let one = fb.f32_value(1.0)?;
     let f32_ = t.f32_;
-    let none = u32s(fb, t, 0)?;
+    let none = fb.u32_value(0)?;
     let mip = word_field(fb, t, word, SamplerWord::MIP_FILTER_SHIFT, 0b11)?;
     let mipped = fb.binary(BinOp::INotEqual, mip, none)?;
     let low = word_field(fb, t, word, SamplerWord::LEVEL_MIN_SHIFT, 0xf)?;
     let below = word_field(fb, t, word, SamplerWord::LEVEL_MAX_SHIFT, 0xf)?;
-    let last = u32s(fb, t, crate::metal::sampler::LAST_WORD_LEVEL)?;
+    let last = fb.u32_value(crate::metal::sampler::LAST_WORD_LEVEL)?;
     let high = fb.binary(BinOp::ISub, last, below)?;
     let low = fb.convert(ConvOp::ConvertUToF, low, f32_)?;
     let high = fb.convert(ConvOp::ConvertUToF, high, f32_)?;
@@ -646,12 +639,12 @@ fn levels(
     let nearest = fb.select(linear, zero, one)?;
     let read: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, _| {
         let count = fb.query(ImageQuery::Levels, img)?;
-        let one = u32s(fb, t, 1)?;
+        let one = fb.u32_value(1)?;
         let last = fb.binary(BinOp::ISub, count, one)?;
         let last = fb.convert(ConvOp::ConvertUToF, last, f32_)?;
         let grid = super::level::clamped_on_grid(fb, level, (zero, None), last)?;
         let near = super::level::nearest_on_grid(fb, grid)?;
-        let linear = u32s(fb, t, SamplerMipFilter::Linear.as_raw())?;
+        let linear = fb.u32_value(SamplerMipFilter::Linear.as_raw())?;
         let blends = fb.binary(BinOp::IEqual, mip, linear)?;
         Ok(ArmEnd::FallThrough(vec![
             fb.select(blends, grid.0, near)?,
@@ -703,14 +696,14 @@ fn common(
     let (first, k) = footprint(fb, site, (scale, middle, down))?;
     let first = match site.offset {
         Some(offset) => {
-            let none = u32s(fb, t, 0)?;
+            let none = fb.u32_value(0)?;
             let by = placed(fb, t, site, (offset, none))?;
             fb.binary(BinOp::FAdd, first, by)?
         }
         None => first,
     };
     // The common state's texture reads 1 in alpha.
-    let one = f32s(fb, t, 1.0)?;
+    let one = fb.f32_value(1.0)?;
     let none = two(fb, t, 0.0)?;
     // A whole footprint inside the level is its first texel, which no addressing moves.
     let whole = fb.binary(BinOp::FOrdEqual, k, none)?;
@@ -725,7 +718,7 @@ fn common(
             let i = fb.composite_extract(first, &[axis])?;
             at.push(fb.convert(ConvOp::ConvertFToU, i, t.u32_)?);
         }
-        let none = u32s(fb, t, 0)?;
+        let none = fb.u32_value(0)?;
         if let Some(layer) = site.layer {
             let (_, raw) = level_size(fb, t, (site.img, site.image), none)?;
             at.push(layer_index(fb, t, layer, raw)?);
@@ -779,7 +772,7 @@ fn layer_index(
     layer: SValue,
     raw: SValue,
 ) -> BResult<SValue> {
-    let (none, one) = (f32s(fb, t, 0.0)?, f32s(fb, t, 1.0)?);
+    let (none, one) = (fb.f32_value(0.0)?, fb.f32_value(1.0)?);
     let count = fb.composite_extract(raw, &[2])?;
     let count = fb.convert(ConvOp::ConvertUToF, count, t.f32_)?;
     let last = fb.binary(BinOp::FSub, count, one)?;
@@ -825,7 +818,7 @@ fn footprint(
 
 /// The value (a `vec4` of `f32`) of a sample at `site` of a texture of word bits `bits` under any
 /// state, at the levels `levels` ([`levels`]): the sum of the footprints' texels, each its value
-/// ([`xr::srgb_read`]) or the border's times its weight, in one loop over the texels of the one or
+/// ([`xr::srgb_texel`]) or the border's times its weight, in one loop over the texels of the one or
 /// two levels, so that a driver keeps no more than one texel at a time.
 fn general(
     cx: &mut EmitCx<'_>,
@@ -834,29 +827,28 @@ fn general(
     site: Filtered,
     (bits, levels): (SValue, SValue),
 ) -> BResult<SValue> {
-    let none = u32s(fb, t, 0)?;
-    let (zero, one) = (f32s(fb, t, 0.0)?, f32s(fb, t, 1.0)?);
+    let none = fb.u32_value(0)?;
+    let (zero, one) = (fb.f32_value(0.0)?, fb.f32_value(1.0)?);
     let near = fb.composite_extract(levels, &[0])?;
     let near = fb.binary(BinOp::FOrdNotEqual, near, zero)?;
     let base = fb.composite_extract(levels, &[1])?;
     let share = fb.composite_extract(levels, &[2])?;
     let blends = fb.binary(BinOp::FOrdGreaterThan, share, zero)?;
-    let (four, eight) = (u32s(fb, t, 4)?, u32s(fb, t, 8)?);
+    let (four, eight) = (fb.u32_value(4)?, fb.u32_value(8)?);
     let count = fb.select(blends, eight, four)?;
     // The filter's grid: 1/256ths of a texel from the first texel's centre, or whole texels.
-    let (steps, middle) = (f32s(fb, t, 256.0)?, f32s(fb, t, 127.5)?);
+    let (steps, middle) = (fb.f32_value(256.0)?, fb.f32_value(127.5)?);
     let steps = fb.select(near, one, steps)?;
     let middle = fb.select(near, zero, middle)?;
     let vec2 = vec2_ty(fb, t)?;
     let steps = fb.composite_construct(vec2, &[steps; 2])?;
     let middle = fb.composite_construct(vec2, &[middle; 2])?;
     let down = inverse(fb, t, steps)?;
-    let mapped = xr::srgb_mapped(fb, bits)?;
+    let texels = xr::srgb_texels(fb, bits)?;
     let bool_ = fb.module().ty(SType::Bool)?;
-    let yes = scalar(fb, bool_, 1)?;
-    let yes = value(fb, yes)?;
+    let yes = fb.scalar_value(bool_, 1)?;
     // The texture word's border texels, where a format's treatment holds them.
-    let up = u32s(fb, t, BicubicTexels::BORDER)?;
+    let up = fb.u32_value(BicubicTexels::BORDER)?;
     let border = fb.binary(BinOp::ShiftLeftLogical, bits, up)?;
     let border = word_border_texel(fb, t, Bits(border), site.word)?;
     let (trip, sum) = (fb.local_var(t.u32_, None)?, fb.local_var(t.vec4, None)?);
@@ -883,7 +875,7 @@ fn general(
         let mut tap = Vec::with_capacity(2);
         let mut inside = yes;
         for (axis, shift) in (0..2).zip(SamplerWord::ADDRESS_SHIFT) {
-            let bit = u32s(fb, t, 1 << axis)?;
+            let bit = fb.u32_value(1 << axis)?;
             let bit = fb.binary(BinOp::BitwiseAnd, n, bit)?;
             let far = fb.binary(BinOp::INotEqual, bit, none)?;
             let i = fb.composite_extract(first, &[axis])?;
@@ -905,8 +897,7 @@ fn general(
             tap.push(layer_index(fb, t, layer, raw)?);
         }
         let x = fetched(cx, fb, t, site.img, (&tap, at))?;
-        let v = xr::srgb_read(fb, x, site.half)?;
-        let v = fb.select(mapped, v, x)?;
+        let v = xr::srgb_texel(fb, texels, x, site.half)?;
         let bvec4 = fb.module().ty(SType::Vector {
             elem: bool_,
             len: 4,
@@ -918,7 +909,7 @@ fn general(
         let x = fb.load(sum, MemAccess::default())?;
         let x = fb.binary(BinOp::FAdd, x, v)?;
         fb.store(sum, x, MemAccess::default())?;
-        let bit = u32s(fb, t, 1)?;
+        let bit = fb.u32_value(1)?;
         let n = fb.binary(BinOp::IAdd, n, bit)?;
         fb.store(trip, n, MemAccess::default())?;
         let done = fb.binary(BinOp::UGreaterThanEqual, n, count)?;
@@ -941,7 +932,7 @@ fn placed(
     site: Filtered,
     (offset, level): (SValue, SValue),
 ) -> BResult<SValue> {
-    let none = u32s(fb, t, 0)?;
+    let none = fb.u32_value(0)?;
     let (_, size) = level_size(fb, t, (site.img, site.image), level)?;
     let (_, base) = level_size(fb, t, (site.img, site.image), none)?;
     let mut by = Vec::with_capacity(2);
@@ -994,19 +985,7 @@ fn vec2_ty(fb: &mut FunctionBuilder<'_>, t: &Tys) -> BResult<TypeId> {
 
 /// The `f32` constant `v` in two lanes.
 fn two(fb: &mut FunctionBuilder<'_>, t: &Tys, v: f32) -> BResult<SValue> {
-    let v = f32s(fb, t, v)?;
+    let v = fb.f32_value(v)?;
     let vec2 = vec2_ty(fb, t)?;
     fb.composite_construct(vec2, &[v; 2])
-}
-
-/// The `u32` constant `v`.
-fn u32s(fb: &mut FunctionBuilder<'_>, t: &Tys, v: u32) -> BResult<SValue> {
-    let c = scalar(fb, t.u32_, u64::from(v))?;
-    value(fb, c)
-}
-
-/// The `f32` constant `v`.
-fn f32s(fb: &mut FunctionBuilder<'_>, t: &Tys, v: f32) -> BResult<SValue> {
-    let c = scalar(fb, t.f32_, u64::from(v.to_bits()))?;
-    value(fb, c)
 }

@@ -18,19 +18,24 @@
 //! - an `addrspacecast` from a pointer of a device, thread or threadgroup space brings in that
 //!   space, and so does a constant expression of such a cast;
 //! - a null, undefined or poison constant brings in none: it points nowhere;
+//! - a generic pointer loaded from memory threads share is in one group with every one the entry
+//!   stores there, the buffers one memory and threadgroup memory another; a buffer's are device
+//!   pointers ([`plan::Shared`]);
 //! - a generic pointer a call, an `inttoptr`, an atomic or a load from other memory gives, or a
 //!   parameter, brings in a space only the run knows, and so does an aggregate a load or a call
 //!   gives for each of its leaves.
 //!
-//! A group that pointers of two spaces enter, or one a space only the run knows, is
-//! `Unsupported{GenericPointer(..)}` at the instruction where it does, naming how
-//! ([`GenericPointer`]): no Vulkan pointer holds either. So is a generic pointer passed to a call
-//! other than a query (the callee's type names the generic space) or returned, alone or in an
-//! aggregate (`Call`).
+//! A generic pointer into one of two or three spaces as the run decides is first taken apart into
+//! a pointer of each ([`split`]). A group that pointers of two spaces still enter, or one a space
+//! only the run knows, is `Unsupported{GenericPointer(..)}` at the instruction where it does,
+//! naming how ([`GenericPointer`]): no Vulkan pointer holds either. So is a generic pointer passed
+//! to a call other than a query, an atomic or a memory intrinsic (the callee's type names the
+//! generic space) or returned, alone or in an aggregate (`Call`).
 //!
-//! Each generic pointer then is its group's pointer type, and a group that no space enters a
-//! thread pointer (it addresses nothing); an aggregate or a vector value's type is its type with
-//! each leaf its group's pointer. A cast into the generic space is its operand. A cast out of it
+//! Each generic pointer then is its group's pointer type, and one of a group that no space enters
+//! a device pointer: it is null or undefined, and a device pointer's null is one a member of an
+//! aggregate can hold. An aggregate or a vector value's type is its type with each leaf its
+//! group's pointer. A cast into the generic space is its operand. A cast out of it
 //! is its operand where it names the group's space, and poison where it names another (an
 //! `addrspacecast` of a pointer not of the space it names is poison). Every other instruction
 //! keeps its operation, its generic constants those of its group's type (a store's, its value's
@@ -41,21 +46,26 @@
 //! variable's or a global's address, a cast of one or an in-bounds step from one is not null, a
 //! null constant is, and a `select` between two such pointers is not null where its condition
 //! picks the one that is not. Else it is a comparison with the null pointer of the group's space.
-//! A generic pointer that only answered queries read goes, with what only it reads. Aggregate
+//! A generic pointer that only answered queries read goes, with what only it reads. An atomic
+//! through a generic pointer (`air.atomic.generic.*`) is that of its group's space, and a copy or a
+//! fill (`llvm.memcpy.p8.*`) that of each of its pointers' groups. Aggregate
 //! types that hold generic pointers in memory (an `alloca`'s or a `getelementptr`'s source type)
 //! keep them: they lay out bytes, and a pointer of every space is 64 bits.
 
 use crate::budget::Meter;
 use crate::error::{DiagName, Error, Feature, GenericPointer, Location, Unsupported};
-use crate::intrinsics::AirIntrinsic;
-use crate::ir::{AddrSpace, Body, Callee, CastOp, Const, ConstExpr, ConstId, Constant, FastMath};
+use crate::intrinsics::{AirIntrinsic, Atomic, LlvmIntrinsic};
+use crate::ir::{AddrSpace, Body, Callee, CastOp, Const, ConstExpr, ConstId, Constant};
 use crate::ir::{FuncId, Idx, InstId, InstKind, IntPredicate, ModuleParts, Type, TypeId, Value};
 
-use super::rewrite::{apply, filled, invariant, scoped, BodyEdit};
+use super::devirt::declare_once;
+use super::inline::declared;
+use super::rewrite::{entry_params, filled, invariant, rebuilt, scoped, BodyEdit};
 
 mod cells;
 mod leaves;
 mod plan;
+mod split;
 
 use plan::{plan, Plan};
 
@@ -99,15 +109,29 @@ struct Cx<'a> {
     params: &'a [TypeId],
 }
 
+/// [`Cx`] without the module's tables, for a rewrite that changes them between its questions.
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    name: &'a DiagName,
+    body: &'a Body,
+    params: &'a [TypeId],
+}
+
+impl Entry<'_> {
+    fn of<'a>(&'a self, parts: &'a ModuleParts) -> Cx<'a> {
+        Cx {
+            name: self.name,
+            body: self.body,
+            parts,
+            params: self.params,
+        }
+    }
+}
+
 impl Cx<'_> {
     /// A generic pointer refused for `how`, at instruction `at` of the entry.
     fn refuse(&self, how: GenericPointer, at: InstId) -> Error {
-        let block = self
-            .body
-            .blocks
-            .iter()
-            .find(|(_, b)| b.start <= at && at < b.end)
-            .map(|(b, _)| b.raw());
+        let block = self.body.block_of(at).map(|b| b.raw());
         Unsupported::not_implemented(Feature::GenericPointer(how))
             .at(Location::function(self.name.clone(), block, Some(at.raw())))
             .into()
@@ -123,11 +147,7 @@ impl Cx<'_> {
     }
 
     fn ty(&self, v: Value) -> Option<TypeId> {
-        match v {
-            Value::Inst(i) => self.body.insts.get(i).map(|inst| inst.ty),
-            Value::Const(c) => self.parts.consts.ty(c),
-            Value::Arg(a) => self.params.get(a.index()).copied(),
-        }
+        self.body.value_ty(&self.parts.consts, self.params, v)
     }
 
     fn is_generic(&self, v: Value) -> bool {
@@ -289,53 +309,177 @@ enum NotNull {
     Run,
 }
 
-/// `body` with every generic pointer a pointer of its group's space (module docs), and whether a
-/// query folded (SCCP then folds what it decides). `func` is the entry whose body it is.
+/// The [`Plan`] of `body`, the body of the entry `name` whose parameters are of types `params`.
+fn planned(
+    (name, body, params): (&DiagName, &Body, &[TypeId]),
+    parts: &ModuleParts,
+    m: &mut Meter,
+) -> Result<Option<Plan>, Error> {
+    let cx = Cx {
+        name,
+        body,
+        parts,
+        params,
+    };
+    scoped(m, |m, held| plan(&cx, m, held))
+}
+
+/// `body` with every generic pointer a pointer of its group's space (module docs), where it holds one,
+/// and then whether a query folded (SCCP then folds what it decides). `func` is the entry whose body it
+/// is.
 pub(super) fn resolve(
     body: Body,
     parts: &mut ModuleParts,
     func: FuncId,
     name: &DiagName,
     m: &mut Meter,
-) -> Result<(Body, bool), Error> {
-    let params: Vec<TypeId> = match parts.funcs.get(func).and_then(|f| parts.types.get(f.ty)) {
-        Some(Type::Function { params, .. }) => params.to_vec(),
-        _ => return Err(invariant("the entry's type is not a function")),
+) -> Result<(Body, Option<bool>), Error> {
+    let params = entry_params(parts, func)?.to_vec();
+    let mut apart = false;
+    let (body, planned) = match planned((name, &body, &params), parts, m) {
+        Err(Error::Unsupported(e))
+            if e.feature == Feature::GenericPointer(GenericPointer::TwoSpaces) =>
+        {
+            // Pointers of two spaces taken apart, where that leaves none.
+            let Some(split) = scoped(m, |m, held| {
+                split::split((name, &body, &params), parts, m, held)
+            })?
+            else {
+                return Err(Error::Unsupported(e));
+            };
+            body.release(m);
+            apart = true;
+            match planned((name, &split, &params), parts, m) {
+                Err(Error::Unsupported(_)) => return Err(Error::Unsupported(e)),
+                other => (split, other?),
+            }
+        }
+        other => (body, other?),
     };
-    let planned = scoped(m, |m, held| {
-        let cx = Cx {
-            name,
-            body: &body,
-            parts,
-            params: &params,
-        };
-        plan(&cx, m, held)
-    })?;
     let Some(plan) = planned else {
-        return Ok((body, false));
+        return Ok((body, None));
     };
     let edited = scoped(m, |m, held| {
         rewrite(&body, parts, (name, &params), &plan, m, held)
     })?;
     body.release(m);
-    Ok((edited, plan.folds))
+    Ok((edited, Some(plan.folds || apart)))
 }
 
-/// Whether `kind` is a query or a comparison of generic pointers, whose space is its pointer's,
-/// or a store of a generic pointer, whose space is its value's.
+/// The atomic through a generic pointer, its first operand, that `kind` is, with its declaration.
+fn atomic(kind: &InstKind) -> Option<(FuncId, Atomic, Value)> {
+    match kind.air_call()? {
+        (decl, AirIntrinsic::Atomic(a), call) if a.space == AddrSpace::Generic => {
+            Some((decl, a, *call.args.first()?))
+        }
+        _ => None,
+    }
+}
+
+/// The spaces of the destination and the source of the memory intrinsic `kind` is, where one of them
+/// is generic: an unoptimized program of MSL 4.1 copies a structure passed by value so.
+fn memory(kind: &InstKind) -> Option<[Option<AddrSpace>; 2]> {
+    let InstKind::Call(call) = kind else {
+        return None;
+    };
+    let spaces = match call.callee {
+        Callee::Llvm {
+            op: LlvmIntrinsic::Memcpy { dst, src, .. },
+            ..
+        } => [Some(dst), Some(src)],
+        Callee::Llvm {
+            op: LlvmIntrinsic::Memset { dst, .. },
+            ..
+        } => [Some(dst), None],
+        _ => return None,
+    };
+    spaces.contains(&Some(AddrSpace::Generic)).then_some(spaces)
+}
+
+/// The memory intrinsic `kind` between pointers of `spaces`, or `None` where neither is generic.
+fn memory_in(
+    parts: &mut ModuleParts,
+    kind: &InstKind,
+    of: impl Fn(&ModuleParts, Value) -> Result<AddrSpace, Error>,
+    m: &mut Meter,
+) -> Result<Option<InstKind>, Error> {
+    let Some(mut spaces) = memory(kind) else {
+        return Ok(None);
+    };
+    let mut kind = kind.clone();
+    if let InstKind::Call(call) = &mut kind {
+        for (space, &arg) in spaces.iter_mut().zip(call.args.iter()) {
+            if *space == Some(AddrSpace::Generic) {
+                *space = Some(of(parts, arg)?);
+            }
+        }
+        if let Callee::Llvm { decl, op } = &mut call.callee {
+            let (name, _, ret, mut params) = declared(parts, *decl)?;
+            // `llvm.memcpy.p8.p0.i64`: the pointers' spaces in their order.
+            let mut words: Vec<String> = name.split('.').map(str::to_owned).collect();
+            for (k, space) in spaces.iter().enumerate() {
+                let Some(space) = *space else { continue };
+                let ptr = parts.types.intern(Type::Ptr { space }, m)?;
+                if let (Some(param), Some(word)) = (params.get_mut(k), words.get_mut(k + 2)) {
+                    *param = ptr;
+                    *word = format!("p{}", space as u32);
+                }
+            }
+            match (op, spaces) {
+                (LlvmIntrinsic::Memcpy { dst, src, .. }, [Some(d), Some(s)]) => {
+                    (*dst, *src) = (d, s);
+                }
+                (LlvmIntrinsic::Memset { dst, .. }, [Some(d), _]) => *dst = d,
+                _ => {}
+            }
+            let ty = parts.types.function(ret, &params, m)?;
+            *decl = declare_once(parts, (words.join(".").as_bytes(), ty), m)?;
+        }
+    }
+    Ok(Some(kind))
+}
+
+/// Whether `kind` is a query of or an atomic through a generic pointer or a comparison of two,
+/// whose space is its pointer's, or a store of a generic pointer, whose space is its value's.
 fn shares(cx: &Cx<'_>, kind: &InstKind) -> bool {
     match kind {
-        InstKind::Call(call) => matches!(
-            call.callee,
-            Callee::Air {
-                op: AirIntrinsic::PointerSpace(_),
-                ..
-            }
-        ),
+        InstKind::Call(call) => {
+            matches!(
+                call.callee,
+                Callee::Air {
+                    op: AirIntrinsic::PointerSpace(_),
+                    ..
+                }
+            ) || atomic(kind).is_some()
+        }
         InstKind::ICmp { a, b, .. } => cx.is_generic(*a) && cx.is_generic(*b),
         InstKind::Store { val, .. } => cx.is_generic(*val),
         _ => false,
     }
+}
+
+/// Atomic `a` of declaration `decl` as the callee that is it in space `s`.
+fn atomic_in(
+    parts: &mut ModuleParts,
+    (decl, a): (FuncId, Atomic),
+    s: AddrSpace,
+    m: &mut Meter,
+) -> Result<Callee, Error> {
+    let word = match s {
+        AddrSpace::Device => ".global.",
+        AddrSpace::Threadgroup => ".local.",
+        _ => ".private.",
+    };
+    let (name, _, ret, mut params) = declared(parts, decl)?;
+    let name = name.replacen(".generic.", word, 1);
+    let ptr = parts.types.intern(Type::Ptr { space: s }, m)?;
+    if let Some(first) = params.first_mut() {
+        *first = ptr;
+    }
+    let ty = parts.types.function(ret, &params, m)?;
+    let decl = declare_once(parts, (name.as_bytes(), ty), m)?;
+    let op = AirIntrinsic::Atomic(Atomic { space: s, ..a });
+    Ok(Callee::Air { decl, op })
 }
 
 /// The interned pointer types and constants the rewrite names.
@@ -414,11 +558,11 @@ fn retyped(
     parts.consts.intern(Constant { ty, value }, m)
 }
 
-/// The space a group of `space` takes: its own, or thread where none entered it.
+/// The space a group of `space` takes: its own, or device where none entered it.
 fn taken(space: Space) -> AddrSpace {
     match space {
         Space::One(s) => s,
-        _ => AddrSpace::Thread,
+        _ => AddrSpace::Device,
     }
 }
 
@@ -430,6 +574,7 @@ fn rewrite(
     m: &mut Meter,
     held: &mut usize,
 ) -> Result<Body, Error> {
+    let entry = Entry { name, body, params };
     let mut edit = BodyEdit::keep_all(body, m, held)?;
     let mut interned = Interned { ptrs: Vec::new() };
     let i1 = parts.types.intern(Type::Int(1), m)?;
@@ -444,25 +589,7 @@ fn rewrite(
     };
     for (i, inst) in body.insts.iter() {
         m.tick(1)?;
-        let generic_of = |parts: &ModuleParts, v: Value| -> bool {
-            let ty = match v {
-                Value::Inst(j) => body.insts.get(j).map(|x| x.ty),
-                Value::Const(c) => parts.consts.ty(c),
-                Value::Arg(a) => params.get(a.index()).copied(),
-            };
-            matches!(
-                ty.and_then(|t| parts.types.get(t)),
-                Some(Type::Ptr {
-                    space: AddrSpace::Generic
-                })
-            )
-        };
-        let result_generic = matches!(
-            parts.types.get(inst.ty),
-            Some(Type::Ptr {
-                space: AddrSpace::Generic
-            })
-        );
+        let result_generic = entry.of(parts).generic(inst.ty);
         let own = plan.space.get(i.index()).copied().unwrap_or(Space::Unseen);
         // An aggregate or a vector that holds generic pointers: its leaves' spaces.
         if let Some(leaves) = plan.leaves.as_ref() {
@@ -481,7 +608,7 @@ fn rewrite(
             v,
         } = inst.kind
         {
-            let from_generic = generic_of(parts, v);
+            let from_generic = entry.of(parts).is_generic(v);
             if result_generic {
                 let s = taken(own);
                 let v = match v {
@@ -502,47 +629,25 @@ fn rewrite(
                 };
                 let group = match v {
                     Value::Inst(j) => plan.space.get(j.index()).copied().unwrap_or(Space::Unseen),
-                    Value::Const(c) => {
-                        Cx {
-                            name,
-                            body,
-                            parts,
-                            params,
-                        }
-                        .constant(c, 0)?
-                        .0
-                    }
+                    Value::Const(c) => entry.of(parts).constant(c, 0)?.0,
                     Value::Arg(_) => return Err(refused(GenericPointer::Call)),
                 };
-                let value = match group {
+                let poison = match group {
                     // A pointer computed from no pointer, made a pointer of another space.
-                    Space::Unseen if to != AddrSpace::Thread && matches!(v, Value::Inst(_)) => {
-                        let poison = parts.consts.intern(
-                            Constant {
-                                ty: inst.ty,
-                                value: Const::Poison,
-                            },
-                            m,
-                        )?;
-                        Value::Const(poison)
-                    }
-                    Space::One(s) if s != to => {
-                        let poison = parts.consts.intern(
-                            Constant {
-                                ty: inst.ty,
-                                value: Const::Poison,
-                            },
-                            m,
-                        )?;
-                        Value::Const(poison)
-                    }
+                    Space::Unseen => to != AddrSpace::Device && matches!(v, Value::Inst(_)),
+                    Space::One(s) => s != to,
                     Space::Many(how, _) => return Err(refused(how)),
-                    _ => match v {
-                        Value::Const(c) => {
-                            Value::Const(retyped(parts, &mut interned, c, to, 0, m)?)
-                        }
-                        other => other,
-                    },
+                };
+                let value = match v {
+                    _ if poison => Value::Const(parts.consts.intern(
+                        Constant {
+                            ty: inst.ty,
+                            value: Const::Poison,
+                        },
+                        m,
+                    )?),
+                    Value::Const(c) => Value::Const(retyped(parts, &mut interned, c, to, 0, m)?),
+                    other => other,
                 };
                 edit.replace(i, value);
                 continue;
@@ -564,22 +669,10 @@ fn rewrite(
                         plan.space.get(j.index()).copied().unwrap_or(Space::Unseen),
                         plan.null.get(j.index()).copied().unwrap_or(true),
                     ),
-                    Value::Const(c) => Cx {
-                        name,
-                        body,
-                        parts,
-                        params,
-                    }
-                    .constant(c, 0)?,
+                    Value::Const(c) => entry.of(parts).constant(c, 0)?,
                     Value::Arg(_) => return Err(refused(GenericPointer::Call)),
                 };
-                let decided = Cx {
-                    name,
-                    body,
-                    parts,
-                    params,
-                }
-                .not_null(p);
+                let decided = entry.of(parts).not_null(p);
                 match (s, decided) {
                     (Space::One(s), NotNull::Is(b)) if s == q.space && nullable => {
                         edit.replace(i, Value::Const(boolean(parts, b, m)?));
@@ -589,15 +682,8 @@ fn rewrite(
                     }
                     (Space::One(s), NotNull::When { c, t: false }) if s == q.space && nullable => {
                         let (t, f) = (boolean(parts, false, m)?, boolean(parts, true, m)?);
-                        edit.rewrite.insert(
-                            i,
-                            InstKind::Select {
-                                c,
-                                t: Value::Const(t),
-                                f: Value::Const(f),
-                                fmf: FastMath::NONE,
-                            },
-                        );
+                        edit.rewrite
+                            .insert(i, InstKind::select(c, Value::Const(t), Value::Const(f)));
                     }
                     (Space::One(s), _) if s == q.space && nullable => {
                         let null = Value::Const(retyped_null(parts, &mut interned, s, m)?);
@@ -607,14 +693,8 @@ fn rewrite(
                             }
                             other => other,
                         };
-                        edit.rewrite.insert(
-                            i,
-                            InstKind::ICmp {
-                                pred: IntPredicate::Ne,
-                                a,
-                                b: null,
-                            },
-                        );
+                        edit.rewrite
+                            .insert(i, InstKind::icmp(IntPredicate::Ne, a, null));
                     }
                     (Space::One(s), _) => {
                         edit.replace(i, Value::Const(boolean(parts, s == q.space, m)?));
@@ -627,39 +707,66 @@ fn rewrite(
                 continue;
             }
         }
+        // An atomic: its group's space's.
+        if let Some((decl, a, p)) = atomic(&inst.kind) {
+            let s = match p {
+                Value::Inst(_) => own,
+                Value::Const(c) => entry.of(parts).constant(c, 0)?.0,
+                Value::Arg(_) => return Err(refused(GenericPointer::Call)),
+            };
+            let mut kind = inst.kind.clone();
+            if let InstKind::Call(call) = &mut kind {
+                call.callee = atomic_in(parts, (decl, a), taken(s), m)?;
+                if let (Value::Const(c), Some(first)) = (p, call.args.first_mut()) {
+                    *first = Value::Const(retyped(parts, &mut interned, c, taken(s), 0, m)?);
+                }
+            }
+            edit.rewrite.insert(i, kind);
+            continue;
+        }
         // Every other instruction: its generic result its group's type, its generic constants
         // that type's, and each aggregate constant holding generic pointers each the space its
         // leaf brings.
         let holds = |parts: &ModuleParts, v: Value| match (v, plan.leaves.as_ref()) {
-            (Value::Const(c), Some(l)) => parts
-                .consts
-                .ty(c)
-                .is_some_and(|t| !generic_of(parts, v) && l.counted(parts, t).unwrap_or(0) > 0),
+            (Value::Const(c), Some(l)) => parts.consts.ty(c).is_some_and(|t| {
+                !entry.of(parts).is_generic(v) && l.counted(parts, t).unwrap_or(0) > 0
+            }),
             _ => false,
         };
+        // A copy or a fill of memory: that of the space of each of its pointers.
+        let moved = memory_in(
+            parts,
+            &inst.kind,
+            |parts, v| match v {
+                Value::Inst(j) => match plan.space.get(j.index()) {
+                    Some(Space::Many(how, _)) => Err(refused(*how)),
+                    s => Ok(taken(s.copied().unwrap_or(Space::Unseen))),
+                },
+                Value::Const(c) => match entry.of(parts).constant(c, 0)?.0 {
+                    Space::Many(how, _) => Err(refused(how)),
+                    s => Ok(taken(s)),
+                },
+                Value::Arg(_) => Err(refused(GenericPointer::Call)),
+            },
+            m,
+        )?;
         let mut constants = false;
         inst.kind.for_each_value(|v| {
-            constants |= matches!(v, Value::Const(_)) && (generic_of(parts, v) || holds(parts, v));
+            constants |=
+                matches!(v, Value::Const(_)) && (entry.of(parts).is_generic(v) || holds(parts, v));
         });
-        let shared = result_generic || shares_in(parts, body, (name, params), &inst.kind);
+        let shared = result_generic || shares(&entry.of(parts), &inst.kind);
         if constants {
-            let mut kind = inst.kind.clone();
+            let mut kind = moved.unwrap_or_else(|| inst.kind.clone());
             let mut failed = None;
             let mut values: Vec<(Value, AddrSpace)> = Vec::new();
             kind.for_each_value(|v| {
                 if let Value::Const(c) = v {
-                    if generic_of(parts, v) {
+                    if entry.of(parts).is_generic(v) {
                         let s = if shared {
                             taken(own)
                         } else {
-                            match (Cx {
-                                name,
-                                body,
-                                parts,
-                                params,
-                            })
-                            .constant(c, 0)
-                            {
+                            match entry.of(parts).constant(c, 0) {
                                 Ok((Space::Many(how, _), _)) => {
                                     failed.get_or_insert(refused(how));
                                     AddrSpace::Thread
@@ -699,13 +806,7 @@ fn rewrite(
                 let (Some(leaves), Some(old)) = (plan.leaves.as_ref(), parts.consts.ty(c)) else {
                     continue;
                 };
-                let cx = Cx {
-                    name,
-                    body,
-                    parts,
-                    params,
-                };
-                let Some(spaces) = leaves::own_spaces(&cx, leaves, c)? else {
+                let Some(spaces) = leaves::own_spaces(&entry.of(parts), leaves, c)? else {
                     continue;
                 };
                 let mut r = leaves::Retyped {
@@ -723,6 +824,8 @@ fn rewrite(
                 }
             });
             edit.rewrite.insert(i, kind);
+        } else if let Some(kind) = moved {
+            edit.rewrite.insert(i, kind);
         }
         if result_generic {
             let t = interned.ptr(parts, taken(own), m)?;
@@ -730,7 +833,7 @@ fn rewrite(
         }
     }
     sweep(body, parts, &mut edit, m, held)?;
-    apply(body, &edit, &|c| c, m)
+    rebuilt(body, &edit, &|c| c, m)
 }
 
 /// Delete the generic pointers `edit` leaves without a use: those only answered queries read, and
@@ -843,23 +946,5 @@ fn retyped_null(
             value: Const::Null,
         },
         m,
-    )
-}
-
-/// [`shares`] over the module's tables alone.
-fn shares_in(
-    parts: &ModuleParts,
-    body: &Body,
-    (name, params): (&DiagName, &[TypeId]),
-    kind: &InstKind,
-) -> bool {
-    shares(
-        &Cx {
-            name,
-            body,
-            parts,
-            params,
-        },
-        kind,
     )
 }

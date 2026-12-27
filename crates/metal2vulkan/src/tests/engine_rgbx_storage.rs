@@ -13,20 +13,14 @@
 //! the device's `Pow`, with and without the RGBX conversion (the interpreter models no `Pow`, so
 //! those modules are checked by their instructions and notes). An `RGB9E5Float` texture's `SharedExponentBits`
 //! writes Metal's truncated shared-exponent word through its `R32_UINT` alias and reads it exactly.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::lower::select::LowerInputs;
 use crate::pipeline::sym::Stage;
 use crate::pipeline::sym::{SlotClass, SlotRef};
-use crate::pipeline::testing::{link_and_validate, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{link_and_validate, llvm_assemble_text, HEADER};
 use crate::spirv::testing::committed_profiles;
 
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
-
-const SLOT: SlotRef = SlotRef {
+pub(super) const SLOT: SlotRef = SlotRef {
     stage: Stage::Kernel,
     class: SlotClass::Texture,
     index: 0,
@@ -34,7 +28,7 @@ const SLOT: SlotRef = SlotRef {
 
 /// A texel type of the kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Texel {
+pub(super) enum Texel {
     Float,
     Half,
     Uint,
@@ -51,33 +45,14 @@ impl Texel {
     }
 }
 
-/// Bitcode of the module `body` (after the AIR header), or `None` without `llvm-as`.
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-rgbx-storage-{}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-        name.replace(' ', "-")
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(x) => Some(x),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("{name}: {why}"),
-    }
+/// Bitcode of the module `body` (after the AIR header).
+pub(super) fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// A kernel reading `read_write` texture slot 0 at its thread's texel moved `dx` texels right,
 /// storing the texel to `out[gid.x]` (buffer 0).
-fn read_kernel(texel: Texel, dx: u32) -> String {
+pub(super) fn read_kernel(texel: Texel, dx: u32) -> String {
     let (vec4, suffix, ty, out_ty, size) = texel.air();
     format!(
         r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %out, <2 x i32> %gid) {{
@@ -109,7 +84,7 @@ declare {{ {vec4}, i8 }} @air.read_texture_2d.{suffix}(ptr addrspace(1), ptr add
 
 /// A kernel writing `value[gid.x]` (buffer 0) to texture slot 0 (`access` `write` or
 /// `read_write`) at its thread's texel.
-fn write_kernel(texel: Texel, access: &str) -> String {
+pub(super) fn write_kernel(texel: Texel, access: &str) -> String {
     let (vec4, suffix, ty, out_ty, size) = texel.air();
     let code = if access == "write" { 2 } else { 3 };
     format!(
@@ -159,9 +134,7 @@ fn an_srgb_storage_read_takes_the_devices_transfer() {
     let mut ran = 0;
     for texel in [Texel::Float, Texel::Half] {
         let what = format!("{texel:?}");
-        let Some(bc) = assemble(&what, &read_kernel(texel, 0)) else {
-            return;
-        };
+        let bc = assemble(&read_kernel(texel, 0));
         for (stem, p) in committed_profiles().expect("profiles") {
             let what = format!("{what} on {stem}");
             let a = crate::pipeline::testing::compile_with(&bc, "k", &p, &srgb_twin(&p))
@@ -193,9 +166,7 @@ fn an_srgb_storage_write_takes_the_devices_conversion() {
     for texel in [Texel::Float, Texel::Half] {
         for access in ["write", "read_write"] {
             let what = format!("{texel:?} {access}");
-            let Some(bc) = assemble(&what, &write_kernel(texel, access)) else {
-                return;
-            };
+            let bc = assemble(&write_kernel(texel, access));
             for (stem, p) in committed_profiles().expect("profiles") {
                 let what = format!("{what} on {stem}");
                 let a = crate::pipeline::testing::compile_with(&bc, "k", &p, &srgb_twin(&p))
@@ -230,9 +201,7 @@ fn an_srgb_twin_write_under_the_identity_domains_encodes() {
     let mut ran = 0;
     for texel in [Texel::Float, Texel::Half, Texel::Uint] {
         let what = format!("{texel:?}");
-        let Some(bc) = assemble(&what, &write_kernel(texel, "write")) else {
-            return;
-        };
+        let bc = assemble(&write_kernel(texel, "write"));
         for (stem, p) in super::engine_word_phases::identity_profiles() {
             let what = format!("{what} on {stem}");
             let compiled =

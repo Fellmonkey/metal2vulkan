@@ -5,78 +5,43 @@
 //! it, each compiled for moltenvk-m3 (for the device's lack, moltenvk-m3's device without one
 //! storage feature at a time):
 //!
-//! - the owned fixture `engine/gmm_gated_members_merged`'s `gmm_textures` with `has_scene` true (a
-//!   bound texture merged with an argument buffer's texture);
+//! - the owned fixture `engine/argument_buffer_or_bound`'s `aob_biased_sampler` (a sampler the
+//!   source states with a level bias merged with an argument buffer's sampler);
 //! - kernels of our own in LLVM text below, over the argument buffer `R` of a sampled texture
 //!   `t`, a written texture `w`, a sampler `s` and a read cube `c` (and, merged with it, `Q` of a
 //!   sampler or `D` of plain data at the same offset), one kernel per structure (two for
 //!   `MemberKind`: a sampler member and a plain-data member); the heap write of `w` meets the
 //!   device's lack.
 //!
-//! `HandleDefinition` has no input: no IR is known to reach it through provenance and access
-//! (`UNREACHED`). The heap groups still refuse what they cannot follow, and `memory::plan`'s tests
-//! assert each of their arms that names it on hand-built bodies. A member-wise `phi` of two packs
-//! that hold one heap texture compiles and lowers as the load it holds (`k_member_phi`).
+//! `HandleDefinition` is met by a texture chosen between a bound one and one in a struct loaded whole
+//! from a plain buffer in a block laid out after the choice (`k_handle_definition`), a load Metal's
+//! compiler does not write; `memory::plan`'s tests assert each arm of the heap groups that names it on
+//! hand-built bodies. A `phi` of two packs that hold one heap texture compiles and lowers as the load
+//! it holds (`k_member_phi`).
 //!
 //! Each outcome is printed before any is judged, so one run names every cause. A buffer of no
 //! layout read as a struct of handles at a constant offset, `engine/ubt_untyped_buffer_texture`'s
-//! `ubt_cast`, compiles (`memory::handles::plain_keys`); a pointer loaded from such a buffer is
+//! `ubt_cast`, compiles (`memory::handles::plain_keys`), and so does a bound texture sampled
+//! through an argument buffer's sampler (`k_slot_heap_sampler`); a pointer loaded from such a buffer is
 //! still `NotArgumentBuffer` (`k_not_argument_buffer`).
 //!
-//! `llvm-as` assembles the inputs; without it the test skips visibly. No GPU is used.
+//! No GPU is used.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use crate::budget::SPIRV_WORDS;
 use crate::device::profile::DeviceProfile;
-use crate::device::{Device, DeviceDescription, VkFeature};
-use crate::error::{ArgumentBufferCause, Error, Feature, Needs};
-use crate::library::{FunctionConstantValue, FunctionConstantValues};
-use crate::metal::DataType;
-use crate::pipeline::compile::{compile_bitcode, EntryRef};
-use crate::pipeline::lower_inputs::LoweringInputs;
+use crate::device::{Device, VkFeature};
+use crate::error::{Error, Feature, Needs};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, meter, profile, AssembleError,
+    compile, description, engine_fixture, link_and_validate, llvm_assemble_text, profile,
+    DATALAYOUT,
 };
 
 use super::engine_layoutless_handles::image_accesses;
 
-const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
-
-fn assemble_text(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble_text(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-abcauses-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    assembled(name, r)
-}
-
-fn assemble_fixture(stem: &str) -> Option<Vec<u8>> {
-    assembled(
-        stem,
-        llvm_assemble(&engine_dir().join(format!("{stem}.ll"))),
-    )
-}
-
-fn assembled(name: &str, r: Result<Vec<u8>, AssembleError>) -> Option<Vec<u8>> {
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
+    llvm_assemble_text(&text)
 }
 
 /// A read of texture `%t` at `(gid, 0)` into `out[0]`, then `ret`.
@@ -136,6 +101,18 @@ define void @k_memory_load_form(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 
   %t = load atomic ptr addrspace(1), ptr addrspace(2) %r monotonic, align 8
 {read}}}
 
+define void @k_handle_definition(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid, ptr addrspace(1) %plain) {{
+entry:
+  %odd = trunc i32 %gid to i1
+  br i1 %odd, label %make, label %join
+join:
+  %t = phi ptr addrspace(1) [ %t1, %make ], [ %plain, %entry ]
+{read}make:
+  %pl = load {{ ptr addrspace(1), i32 }}, ptr addrspace(1) %out, align 8
+  %t1 = extractvalue {{ ptr addrspace(1), i32 }} %pl, 0
+  br label %join
+}}
+
 define void @k_member_phi(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
 entry:
   %t0 = load ptr addrspace(1), ptr addrspace(2) %r, align 8
@@ -173,18 +150,20 @@ j:
 {read}}}
 
 define void @k_pointer_roots(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
-  %p = load ptr addrspace(2), ptr addrspace(1) %out, align 8
+  %w = load i64, ptr addrspace(1) %out, align 8
+  %g = zext i32 %gid to i64
+  %x = xor i64 %w, %g
+  %p = inttoptr i64 %x to ptr addrspace(2)
   %odd = trunc i32 %gid to i1
   %q = select i1 %odd, ptr addrspace(2) %r, ptr addrspace(2) %p
   %t = load ptr addrspace(1), ptr addrspace(2) %q, align 8
 {read}}}
 
 define void @k_nested_address(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
-  %p0 = load ptr addrspace(2), ptr addrspace(1) %out, align 8
-  %o1 = getelementptr inbounds i8, ptr addrspace(1) %out, i64 8
-  %p1 = load ptr addrspace(2), ptr addrspace(1) %o1, align 8
-  %odd = trunc i32 %gid to i1
-  %q = select i1 %odd, ptr addrspace(2) %p0, ptr addrspace(2) %p1
+  %w = load i64, ptr addrspace(1) %out, align 8
+  %g = zext i32 %gid to i64
+  %x = xor i64 %w, %g
+  %q = inttoptr i64 %x to ptr addrspace(2)
   %t = load ptr addrspace(1), ptr addrspace(2) %q, align 8
 {read}}}
 
@@ -204,12 +183,37 @@ define void @k_heap_cube(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {
   ret void
 }}
 
+define void @k_plain_wide(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
+  %o1 = getelementptr inbounds i8, ptr addrspace(1) %out, i64 8
+  %p = load ptr addrspace(1), ptr addrspace(1) %o1, align 8
+  %o2 = getelementptr inbounds i8, ptr addrspace(1) %out, i64 16
+  %odd = trunc i32 %gid to i1
+  %q = select i1 %odd, ptr addrspace(1) %o2, ptr addrspace(1) %p
+  %v = load i32, ptr addrspace(1) %q, align 4
+  %o3 = getelementptr inbounds i8, ptr addrspace(1) %out, i64 32
+  store i32 %v, ptr addrspace(1) %o3, align 4
+  %o4 = getelementptr inbounds i8, ptr addrspace(1) %out, i64 24
+  %t = load ptr addrspace(1), ptr addrspace(1) %o4, align 8
+{read}}}
+
 define void @k_slot_heap_sampler(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid, ptr addrspace(1) %plain) {{
   %ps = getelementptr inbounds i8, ptr addrspace(2) %r, i64 16
   %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
   %sv = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %plain, ptr addrspace(2) %s, <2 x float> splat (float 5.000000e-01), i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
   %sx = extractvalue {{ <4 x float>, i8 }} %sv, 0
   store <4 x float> %sx, ptr addrspace(1) %out, align 16
+  ret void
+}}
+
+define void @k_sampler_stored(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid, ptr addrspace(2) %bound) {{
+  store ptr addrspace(2) %bound, ptr addrspace(1) %out, align 8
+  ret void
+}}
+
+define void @k_heap_sampler_stored(ptr addrspace(2) %r, ptr addrspace(1) %out, i32 %gid) {{
+  %ps = getelementptr inbounds i8, ptr addrspace(2) %r, i64 16
+  %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
+  store ptr addrspace(2) %s, ptr addrspace(1) %out, align 8
   ret void
 }}
 
@@ -220,7 +224,7 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
 declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
 
-!air.kernel = !{{!0, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !25, !26}}
+!air.kernel = !{{!0, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !25, !26, !27, !30, !36, !37}}
 !air.version = !{{!9}}
 !air.language_version = !{{!10}}
 !0 = !{{ptr @k_heap_write, !1, !2}}
@@ -250,13 +254,19 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 !24 = !{{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"plain"}}
 !25 = !{{ptr @k_member_kind_data, !1, !31}}
 !26 = !{{ptr @k_member_phi_direct, !1, !2}}
+!27 = !{{ptr @k_plain_wide, !1, !2}}
 !28 = !{{!3, !7, !8, !29}}
 !29 = !{{i32 3, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !32, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Q", !"air.arg_name", !"q"}}
+!30 = !{{ptr @k_handle_definition, !1, !23}}
 !31 = !{{!3, !7, !8, !33}}
 !32 = !{{i32 0, i32 8, i32 0, !"sampler", !"s0", !"air.indirect_argument", !34}}
 !33 = !{{i32 3, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !35, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"D", !"air.arg_name", !"d"}}
 !34 = !{{i32 0, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s0"}}
 !35 = !{{i32 0, i32 16, i32 0, !"float4", !"v"}}
+!36 = !{{ptr @k_sampler_stored, !1, !38}}
+!37 = !{{ptr @k_heap_sampler_stored, !1, !2}}
+!38 = !{{!3, !7, !8, !39}}
+!39 = !{{i32 3, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"bound"}}
 "#
     )
 }
@@ -290,10 +300,7 @@ declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr a
 
 /// moltenvk-m3's device without `feature`, or its refusal where that device is below the floor.
 fn m3_without(feature: VkFeature) -> Result<DeviceProfile, Error> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    let mut desc = description("moltenvk-m3").expect("description");
     desc.features.remove(&feature);
     Ok(Device::from_queries(desc)?.profile().clone())
 }
@@ -309,41 +316,23 @@ fn cause_of(e: &Error) -> Option<String> {
     }
 }
 
-/// The causes no IR is known to reach through provenance and access, each with why it has no input.
-/// An input that reaches one belongs among the inputs below, and the cause leaves this list.
-const UNREACHED: [(ArgumentBufferCause, &str); 1] = [(
-    ArgumentBufferCause::HandleDefinition,
-    "no IR known to reach it through provenance and access",
-)];
-
-/// Each structure's input reaches its cause, no input reaches a cause of [`UNREACHED`], and the
-/// device's lack of a heap array's features is that cause on each device that lacks one (at least
-/// one does).
+/// Each structure's input reaches its cause, and the device's lack of a heap array's features is that
+/// cause on each device that lacks one (at least one does).
 #[test]
 fn each_argument_buffer_refusal_names_its_cause() {
-    let (Some(text), Some(no_layout), Some(gmm), Some(ubt)) = (
-        assemble_text("abc_causes", &kernels()),
-        assemble_text("abc_no_layout", &no_layout()),
-        assemble_fixture("gmm_gated_members_merged"),
-        assemble_fixture("ubt_untyped_buffer_texture"),
-    ) else {
-        return;
-    };
+    let (text, no_layout, aob, ubt) = (
+        assemble_text(&kernels()),
+        assemble_text(&no_layout()),
+        engine_fixture("argument_buffer_or_bound"),
+        engine_fixture("ubt_untyped_buffer_texture"),
+    );
     let m3: DeviceProfile = profile("moltenvk-m3").expect("profile");
-    let has_scene = FunctionConstantValues::defaults()
-        .with_index(0, FunctionConstantValue::new(DataType::Bool, [1u8]));
-    let gmm_textures = compile_bitcode(
-        &gmm,
-        EntryRef::Name("gmm_textures"),
-        &has_scene,
-        &m3,
-        &LoweringInputs::new(),
-        &mut meter(),
-        SPIRV_WORDS,
-    )
-    .map(|_| ());
     let mut outcomes: Vec<(&str, &str, Result<(), Error>)> = vec![
-        ("StaticAndHeap", "gmm_textures", gmm_textures),
+        (
+            "StaticAndHeap",
+            "aob_biased_sampler",
+            compile(&aob, "aob_biased_sampler", &m3).map(|_| ()),
+        ),
         (
             "NoLayout",
             "k_no_layout",
@@ -351,7 +340,6 @@ fn each_argument_buffer_refusal_names_its_cause() {
         ),
     ];
     for (cause, entry) in [
-        ("HeapSamplerOnSlotTexture", "k_slot_heap_sampler"),
         ("MemberKind", "k_member_kind"),
         ("MemberKind", "k_member_kind_data"),
         ("MixedAccess", "k_mixed_access"),
@@ -361,11 +349,15 @@ fn each_argument_buffer_refusal_names_its_cause() {
         ("NotArgumentBuffer", "k_not_argument_buffer"),
         ("NestedAddress", "k_nested_address"),
         ("HeapCube", "k_heap_cube"),
+        ("HandleDefinition", "k_handle_definition"),
     ] {
         outcomes.push((cause, entry, compile(&text, entry, &m3).map(|_| ())));
     }
     if let Err(e) = compile(&ubt, "ubt_cast", &m3) {
         panic!("ubt_cast, a buffer of no layout read at a constant offset, is refused: {e}");
+    }
+    if let Err(e) = compile(&text, "k_slot_heap_sampler", &m3) {
+        panic!("a bound texture through an argument buffer's sampler is refused: {e}");
     }
     let mut failed = Vec::new();
     for (cause, entry, outcome) in &outcomes {
@@ -377,15 +369,6 @@ fn each_argument_buffer_refusal_names_its_cause() {
         let named = outcome.as_ref().err().and_then(cause_of);
         if named.as_deref() != Some(*cause) {
             failed.push(line);
-        }
-    }
-    for (cause, why) in UNREACHED {
-        let cause = format!("{cause:?}");
-        eprintln!("{cause}: {why}");
-        for (_, entry, outcome) in &outcomes {
-            if outcome.as_ref().err().and_then(cause_of).as_deref() == Some(cause.as_str()) {
-                failed.push(format!("{cause}: reached by {entry}"));
-            }
         }
     }
     // The heap arrays' features: the heap write of `w` on moltenvk-m3's device without each
@@ -429,15 +412,28 @@ fn each_argument_buffer_refusal_names_its_cause() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// A sampler goes into device memory straight from another argument buffer alone (Metal Shading
+/// Language, 2.13.1): the store of an argument buffer's compiles, and the store of a bound one is
+/// refused.
+#[test]
+fn a_bound_sampler_is_not_stored_into_device_memory() {
+    let text = assemble_text(&kernels());
+    let m3 = profile("moltenvk-m3").expect("profile");
+    if let Err(e) = compile(&text, "k_heap_sampler_stored", &m3) {
+        panic!("an argument buffer's sampler stored into device memory is refused: {e}");
+    }
+    let e = (compile(&text, "k_sampler_stored", &m3).map(|_| ()))
+        .expect_err("a bound sampler stored into device memory compiles");
+    assert!(format!("{e:?}").contains("HandleUse"), "{e}");
+}
+
 /// A member-wise `phi` of two packs that each hold the texture one load reads from an argument
 /// buffer (`k_member_phi`) compiles for moltenvk-m3, passes L3, and lowers every image access as
 /// the same body does with the texture taken from the load itself (`k_member_phi_direct`): the heap
 /// groups follow the member's path through the `phi` as provenance resolves it.
 #[test]
 fn a_member_phi_of_one_heap_handle_lowers_as_its_load() {
-    let Some(text) = assemble_text("abc_member_phi", &kernels()) else {
-        return;
-    };
+    let text = assemble_text(&kernels());
     let m3: DeviceProfile = profile("moltenvk-m3").expect("profile");
     let accesses = |entry: &str| {
         let a = compile(&text, entry, &m3).unwrap_or_else(|e| panic!("{entry}: {e}"));
@@ -447,4 +443,25 @@ fn a_member_phi_of_one_heap_handle_lowers_as_its_load() {
     let direct = accesses("k_member_phi_direct");
     assert!(!direct.is_empty(), "k_member_phi_direct: no image access");
     assert_eq!(accesses("k_member_phi"), direct);
+}
+
+/// A texture's member is known in a function that merges the address of the buffer it lies in with
+/// an address loaded from memory, which makes every pointer into that buffer a device address: in
+/// an argument buffer (`sps_arguments` of `engine/self_pointing_structs`, which reads a pointer
+/// member or the same one of the struct it points to) and in a plain buffer (`k_plain_wide`). Both
+/// compile for moltenvk-m3 and pass L3, with an image access each.
+#[test]
+fn a_texture_beside_a_merged_address_is_its_member() {
+    let m3: DeviceProfile = profile("moltenvk-m3").expect("profile");
+    for (lib, entry) in [
+        (engine_fixture("self_pointing_structs"), "sps_arguments"),
+        (assemble_text(&kernels()), "k_plain_wide"),
+    ] {
+        let a = compile(&lib, entry, &m3).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        let (_, words) = link_and_validate(&a, &m3).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        assert!(
+            !image_accesses(&words).is_empty(),
+            "{entry}: no image access"
+        );
+    }
 }

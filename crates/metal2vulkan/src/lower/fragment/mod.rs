@@ -16,9 +16,15 @@
 //!   (`Unsupported{Imageblocks, NotImplemented}`, `ImageblockCause::FragmentData`).
 //! - **Sample count** (`get_num_samples`): Metal's header spells `get_num_samples()` as the call
 //!   with operand 0, the pipeline's rasterization sample count. It reads the `SpecKey::SampleCount`
-//!   specialization constant (`RuntimeFact::SampleCount`, default 1), which the binder sets to the
+//!   specialization constant (default 1), which the consumer sets to the
 //!   pipeline's `rasterizationSamples`. A call with another operand is refused: no other operand's
 //!   meaning is established.
+//! - **Sample positions** (`get_sample_position`): Vulkan has no instruction that reads where a
+//!   sample lies, so the function reads the sample's sixteenths from the words the consumer pushes
+//!   (`PushField::SamplePositions`). An index past the pass's samples, undefined in Metal, reads
+//!   one of the eight samples the words hold. Metal's header spells the call with second operand 0,
+//!   and without it in a library for macOS 10.13 or older; another operand is refused, as the
+//!   count's is.
 //! - **Stencil output**: a `[[stencil]]` output is `FragStencilRefEXT` where the device has
 //!   `VK_EXT_shader_stencil_export` (`stage_io`). Without it the function stores no reference and
 //!   keeps a fragment only where its output holds the bit the draw pushes, and the consumer draws
@@ -54,27 +60,26 @@ pub(crate) use color::{input_texel, plan_fetch, texture_decl};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::air::abi::{AbiInt, ParamBinding, ParamRole};
+use crate::air::abi::{AbiInt, Builtin, ParamBinding, ParamRole};
 use crate::air::intrinsics::{AirIntrinsic, Fragment};
-use crate::air::ir::{Callee, Const, Inst, InstId, InstKind, Value};
+use crate::air::ir::{Callee, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
 use crate::device::subgroup::OpBits;
 use crate::error::{Attachment, Error, Feature, ImageblockCause, LowerFamily, Unsupported};
-use crate::lower::arith::legal::{form_on, Form};
+use crate::lower::arith::legal::{form_on, FloatFmt, Form, Held};
 use crate::lower::arith::ops;
 use crate::lower::emit::{EmitCx, FamilyDecls};
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::stage_io;
 use crate::lower::strategy::FamilyStrategy;
 use crate::pipeline::artifact::PrecisionNote;
-use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::sym::{SpecKey, Stage};
+use crate::pipeline::sym::{PushField, SpecKey, Stage};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, KillForm};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{FuncId, GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ExecMode, IoDir, MemAccess, QuadDirection, StorageClass,
+    BinOp, ConstBits, ConvOp, ExecMode, IoDir, MemAccess, QuadDirection, StorageClass,
     Type as SType, UnOp,
 };
 
@@ -97,6 +102,8 @@ pub enum FragmentStrategy {
     Discard,
     /// `get_num_samples()`: the `SpecKey::SampleCount` constant in the result's form.
     NumSamples(Form),
+    /// `get_sample_position(index)`: the sample's sixteenths, from the pushed words.
+    SamplePosition(ValueId),
     /// `quad_is_helper_thread()` and `simd_is_helper_thread()`: in a fragment function
     /// `OpIsHelperInvocationEXT` where a discard demotes, else the `HelperInvocation` input, or a
     /// predicated discard's `discarded`; `false` in every other stage, as Metal answers there.
@@ -118,6 +125,7 @@ impl FamilyStrategy for FragmentStrategy {
         Cow::Borrowed(match self {
             FragmentStrategy::Discard => "fragment.discard",
             FragmentStrategy::NumSamples(_) => "fragment.num_samples",
+            FragmentStrategy::SamplePosition(_) => "fragment.sample_position",
             FragmentStrategy::IsHelperThread => "fragment.is_helper_thread",
             FragmentStrategy::Interpolate(_) => "fragment.interpolate",
             FragmentStrategy::Hoisted => "fragment.interpolate_hoisted",
@@ -133,7 +141,13 @@ impl FamilyStrategy for FragmentStrategy {
         match self {
             FragmentStrategy::Discard => 24,
             FragmentStrategy::NumSamples(_) => 16,
+            // The index's word and shift, each coordinate's byte, its float and its sixteenth, and
+            // their constants.
+            FragmentStrategy::SamplePosition(_) => 96,
             FragmentStrategy::IsHelperThread => 32,
+            // An offset's move, the plane's six parts, its value and its divisor there, and the
+            // entry's reads of them, charged once a site.
+            FragmentStrategy::Interpolate(read) if read.on_plane() => 192,
             // An offset's move and clamp, and their constants, or a sample's mask; the read is
             // the parameter's use (`stage_io`).
             FragmentStrategy::Interpolate(_) => 32,
@@ -162,6 +176,9 @@ pub struct FragmentPlan {
     pub terminate_invocation: bool,
     /// The function asks whether its thread is a helper (`IsHelperThread`).
     pub helper_queries: bool,
+    /// An atomic of the function is a compare-and-swap loop, which a helper skips (`access::atomic`):
+    /// the values atomics answer a helper are undefined, so its exit need never hold there.
+    pub helper_loops: bool,
     /// The interpolation reads at a constant sample or offset where some of the quad may have
     /// left (`FragmentStrategy::Hoisted`), by instruction: [`emit_entry`] makes each in the
     /// function's first block, where every invocation of the quad runs, and holds its value.
@@ -180,7 +197,7 @@ pub struct FragmentPlan {
     /// The colors of `texture_fetches` the function reads in place through their input
     /// attachments where bit 31 of the pushed word is set (`LoweringInputs::input_attachments`,
     /// `color`), each with whether its image holds an `A8Unorm` attachment's alpha in red
-    /// (`LoweringInputs::alpha_in_red_colors`), which the read moves to alpha itself, as the
+    /// (`ColorForm::Rotated::alpha_in_red`), which the read moves to alpha itself, as the
     /// element's view's components do.
     pub in_place_colors: BTreeMap<u32, bool>,
     /// Every input attachment the function declares, by color, with its image's numeric class:
@@ -188,8 +205,8 @@ pub struct FragmentPlan {
     /// (`TexturePlan::in_place`), whose variables the texture family declares (`input`).
     pub inputs: BTreeMap<u32, crate::pipeline::sym::SampledType>,
     /// The colors of `in_place_colors` whose read a blend the function computes needs in
-    /// rasterization order within a draw (`stage_io::extended_unorm_color`, on a device without
-    /// `dualSrcBlend` and without the attachment feedback loop): the module requires
+    /// rasterization order within a draw (`stage_io::extended_unorm_color`, without
+    /// the attachment feedback loop). The module requires
     /// `VkFeature::RasterizationOrderColorAttachmentAccess`, so the consumer renders it only in a
     /// subpass that orders its input reads, and reads each of them in place.
     pub ordered_colors: BTreeSet<u32>,
@@ -203,6 +220,12 @@ pub struct FragmentPlan {
     /// The stage interface's `FragCoord` object, which gives the pixel a color read through a
     /// pushed texture fetches (`texture_fetches`).
     pub fetch_coord: Option<usize>,
+    /// The stage interface's `Layer` object, the layer the invocation renders, at which the
+    /// function reads each color it fetches through an arrayed element
+    /// (`LoweringInputs::arrayed_fetches`) or a 3D one (`LoweringInputs::volume_fetches`); `None`
+    /// where it fetches none so, or where the profile cannot declare it, and each such read is at
+    /// layer 0, the one layer a pass there renders.
+    pub fetch_layer: Option<usize>,
     /// The stage interface's `SampleId` object, at which a function compiled for a multisampled
     /// pipeline (`LoweringInputs::multisampled`) reads each color it fetches: Metal runs such a
     /// function once per covered sample and reads its own sample.
@@ -210,9 +233,12 @@ pub struct FragmentPlan {
     /// The function reads `[[sample_mask]]` and runs once per covered sample on Metal: its loop
     /// over the covered samples, or why it has none (`coverage`).
     pub coverage: Option<CoveragePlan>,
-    /// The function returns a `[[depth(...)]]` output (`StageIoPlan::depth_clamp`). Inside an
+    /// The function returns a `[[depth(...)]]` output (`StageIoPlan::depth`). Inside an
     /// interlocked body each return records a positive NaN depth as discarded.
     pub depth_output: bool,
+    /// Each return runs the pipeline's private alpha test (`StageIoPlan::alpha_test`). Inside an
+    /// interlocked body it records a failure as discarded.
+    pub alpha_test: bool,
 }
 
 impl FragmentPlan {
@@ -228,19 +254,27 @@ impl FragmentPlan {
     }
 
     /// The function reads the `HelperInvocation` input: before a whole-quad exit of predicated
-    /// sites, or for a helper query where no site demotes.
+    /// sites, or to tell a helper where no site demotes.
     fn reads_helper_input(&self) -> bool {
         (self.predicated() && !self.quad_exits.is_empty())
-            || (self.helper_queries && !self.demotes())
+            || (self.tells_helpers() && !self.demotes())
+    }
+
+    /// The function tells its helpers from its other invocations ([`is_helper`]).
+    fn tells_helpers(&self) -> bool {
+        self.helper_queries || self.helper_loops
     }
 
     /// The function declares `discarded`: a predicated site, or inside an interlocked body a
     /// terminate-form site (which records the discard and returns to the entry) or a depth output
-    /// (whose returns record a positive NaN).
+    /// (whose returns record a positive NaN) or the private alpha test (whose returns record its
+    /// failure), or a loop over the covered samples with a pass that may be discarded.
     pub fn records_discards(&self) -> bool {
         self.predicated()
+            || self.coverage.is_some_and(CoveragePlan::records_discards)
             || (self.interlock.is_some()
                 && (self.depth_output
+                    || self.alpha_test
                     || self.discards.values().any(|f| *f == DiscardForm::Terminate)))
     }
 
@@ -357,10 +391,7 @@ pub fn declare(
     }
     if fp.records_discards() {
         let bool_ = mb.ty(SType::Bool)?;
-        let no = mb.constant(Constant::Scalar {
-            ty: bool_,
-            bits: ConstBits(0),
-        })?;
+        let no = mb.scalar_const(bool_, 0)?;
         d.discarded = Some(mb.plain_global(StorageClass::Private, bool_, Some(no))?);
     }
     if fp.reads_helper_input() {
@@ -369,14 +400,8 @@ pub fn declare(
     }
     d.loop_sample = coverage::declare(mb, plan)?;
     if wraps_body(fp) && sample_mask_input(plan).is_some() {
-        let u32_ = mb.ty(SType::Int {
-            width: 32,
-            signed: false,
-        })?;
-        let zero = mb.constant(Constant::Scalar {
-            ty: u32_,
-            bits: ConstBits(0),
-        })?;
+        let u32_ = mb.uint_ty(32)?;
+        let zero = mb.scalar_const(u32_, 0)?;
         d.coverage_copy = Some(mb.plain_global(StorageClass::Private, u32_, Some(zero))?);
     }
     Ok(d)
@@ -428,14 +453,12 @@ pub(super) fn load_coverage(
         return Ok(None);
     };
     let Some(g) = decls.stage_io.globals.get(i).copied() else {
-        return Err(Error::Internal(crate::error::InternalError::new(
-            crate::error::InternalKind::Invariant,
+        return Err(crate::error::invariant(
             "the coverage input without its variable",
-        )));
+        ));
     };
     let base = fb.module().global_value(g)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
+    let zero = fb.u32_value(0)?;
     let word = fb.access_chain(base, &[zero])?;
     let covered = fb.load(word, MemAccess::default())?;
     if let Some(copy) = decls.fragment.coverage_copy {
@@ -474,10 +497,34 @@ pub fn loops_samples(cx: &SelectCx<'_>) -> bool {
     cx.families.fragment.coverage.is_some_and(|c| c.looped)
 }
 
-/// The work before the body, in the function's first block: place the fragment's tile in the
-/// pass's tile memory.
+/// Whether the function reads builtin `builtin`.
+pub(crate) fn reads(cx: &SelectCx<'_>, builtin: Builtin) -> bool {
+    (cx.entry.ep.params.iter())
+        .any(|b| b.role == ParamRole::Builtin(builtin) && coverage::arg_used(cx.body, b.param))
+}
+
+/// [`loops_samples`], of the plan.
+pub(crate) fn loops(plan: &Plan) -> bool {
+    plan.families.fragment.coverage.is_some_and(|c| c.looped)
+}
+
+/// Whether the function loops over its covered samples and discards, so that the loop writes the
+/// samples it keeps.
+pub(crate) fn loop_discards(cx: &SelectCx<'_>) -> bool {
+    cx.families
+        .fragment
+        .coverage
+        .is_some_and(|c| c.looped && c.discards)
+}
+
+/// Whether the body is a pass over one covered sample that may be discarded: its return then
+/// stores the outputs where it was not (`CoveragePlan::records_discards`).
+pub(crate) fn passes_may_be_discarded(plan: &Plan) -> bool {
+    (plan.families.fragment.coverage).is_some_and(CoveragePlan::records_discards)
+}
+
+/// The work before the body, in the function's first block: the reads hoisted there.
 pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
-    crate::lower::access::tile_memory::emit_entry(cx, fb)?;
     // The reads where some of the quad may have left, made here, where every invocation of the
     // quad runs, before any instruction of the body.
     let hoisted: Vec<_> = cx
@@ -495,7 +542,15 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
         let x = crate::lower::stage_io::interpolate(cx, fb, &read)?;
         cx.hold(result, x);
     }
-    crate::lower::stage_io::read_interpolants_at_every_sample(cx, fb)
+    crate::lower::stage_io::read_interpolants_at_every_sample(cx, fb)?;
+    // A looping function's are read before the loop (`coverage::wrap`).
+    match loops(cx.plan) {
+        true => Ok(()),
+        false => {
+            let declared = &cx.decl.families.stage_io;
+            crate::lower::stage_io::read_planes(fb, &cx.plan.families.stage_io, declared)
+        }
+    }
 }
 
 /// After the entry hooks, where [`emit_entry`] made a read where some of the quad may have left:
@@ -507,8 +562,9 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
 /// the read's quad derivative sees invocations that have left. The boundary holds against that
 /// pass order, not by a rule of the spec, which lets these reads stand anywhere.
 pub fn end_entry(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    let sp = &cx.plan.families.stage_io;
     let reads = !cx.plan.families.fragment.hoisted.is_empty()
-        || !cx.plan.families.stage_io.every_sample.is_empty();
+        || !(sp.every_sample.is_empty() && sp.planes.is_empty() || loops(cx.plan));
     if reads {
         fb.branch_to_new_block()
     } else {
@@ -540,11 +596,7 @@ pub fn param_value(
 /// A bool constant.
 fn bool_const(fb: &mut FunctionBuilder<'_>, v: bool) -> BResult<SValue> {
     let ty = fb.module().ty(SType::Bool)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(v)),
-    })?;
-    fb.module().const_value(c)
+    fb.scalar_value(ty, u64::from(v))
 }
 
 /// `if c { kill }` in the open block, which stays open after the construct.
@@ -607,9 +659,9 @@ pub fn emit_quad_exit(
 /// input, or'd with a predicated discard's `discarded` (a predicated invocation is no Vulkan
 /// helper, and Metal's discarded thread is one). A terminating discard leaves no invocation to ask.
 /// No thread of another stage is a helper (measured).
-fn is_helper(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+pub fn is_helper(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
     let fp = &cx.plan.families.fragment;
-    if !fp.helper_queries {
+    if !fp.tells_helpers() {
         return bool_const(fb, false);
     }
     if fp.demotes() {
@@ -620,7 +672,7 @@ fn is_helper(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValu
     };
     let p = fb.module().global_value(helper)?;
     let h = fb.load(p, MemAccess::default())?;
-    if !fp.predicated() {
+    if !fp.predicated() && !passes_may_be_discarded(cx.plan) {
         return Ok(h);
     }
     let Some(discarded) = cx.decl.families.fragment.discarded else {
@@ -645,10 +697,11 @@ pub fn not_discarded(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResu
 
 /// Emit the entry's return terminator after `stage_io::emit_return` stored the outputs: a
 /// predicated discard kills a discarded invocation, which drops its outputs. An interlocked body
-/// only returns; its caller kills after the critical section.
+/// only returns; its caller kills after the critical section. A pass over one covered sample only
+/// returns too: a kill would end every sample's.
 pub fn emit_return(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
     let fp = &cx.plan.families.fragment;
-    if fp.interlock.is_none() && fp.predicated() {
+    if fp.predicated() && fp.return_kill().is_some() {
         let Some(g) = cx.decl.families.fragment.discarded else {
             return Err(cx.fail("a predicated discard without its predicate"));
         };
@@ -665,22 +718,21 @@ pub fn emit_return(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult
 /// body; End; if discarded { kill }; return`; and for a function looping over its covered samples,
 /// where it is a new function that runs `body` once per covered sample (`coverage`).
 pub fn wrap_entry(
+    cx: &mut EmitCx<'_>,
     mb: &mut ModuleBuilder,
-    plan: &Plan,
-    decls: &FamilyDecls,
     body: FuncId,
 ) -> Result<FuncId, Error> {
+    let (plan, decls) = (cx.plan, &cx.decl.families);
     let fp = &plan.families.fragment;
     let decl = &decls.fragment;
     let looped = fp.coverage.is_some_and(|c| c.looped);
     match (fp.interlock, looped) {
         (None, false) => return Ok(body),
-        (None, true) => return coverage::wrap(mb, plan, decls, body),
+        (None, true) => return coverage::wrap(cx, mb, body),
         (Some(_), true) => {
-            return Err(Error::Internal(crate::error::InternalError::new(
-                crate::error::InternalKind::Invariant,
+            return Err(crate::error::invariant(
                 "an interlocked function looping over its covered samples",
-            )))
+            ))
         }
         (Some(_), false) => {}
     }
@@ -688,10 +740,9 @@ pub fn wrap_entry(
         (true, Some(g)) => Some(g),
         (false, _) => None,
         (true, None) => {
-            return Err(Error::Internal(crate::error::InternalError::new(
-                crate::error::InternalKind::Invariant,
+            return Err(crate::error::invariant(
                 "an interlocked discard without its predicate",
-            )))
+            ))
         }
     };
     let kill = fp.kill_form();
@@ -743,8 +794,25 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Fragment
         Fragment::MapCoordinates { .. } => {
             Err(cx.invariant("a rasterization-rate map call canon compiles reached lowering"))
         }
-        Fragment::NumSamples if cx.stage == Stage::Fragment => num_samples(cx, inst, &call.args),
-        Fragment::NumSamples => Err(not_lowered()),
+        Fragment::NumSamples { .. } if cx.stage == Stage::Fragment => {
+            num_samples(cx, inst, &call.args)
+        }
+        Fragment::SamplePosition { .. } if cx.stage == Stage::Fragment => {
+            let (&index, rest) = (call.args.split_first())
+                .ok_or_else(|| cx.invariant("get_sample_position takes an index"))?;
+            if (rest.iter()).any(|&zero| cx.entry.module.int(zero) != Some(0)) {
+                return Err(not_lowered());
+            }
+            let ty = cx
+                .value_ty(index)
+                .ok_or_else(|| cx.invariant("a sample index without a type"))?;
+            cx.lowered_repr(index, ty)?;
+            let index =
+                (cx.values.id(index)).ok_or_else(|| cx.invariant("a sample index out of range"))?;
+            cx.push.insert(PushField::SamplePositions);
+            Ok(FragmentStrategy::SamplePosition(index))
+        }
+        Fragment::NumSamples { .. } | Fragment::SamplePosition { .. } => Err(not_lowered()),
         Fragment::IsHelperThread => {
             if cx.stage == Stage::Fragment {
                 cx.families.fragment.helper_queries = true;
@@ -754,30 +822,77 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Fragment
     }
 }
 
-/// `get_num_samples()`: the call with operand 0, as Metal's header spells it, is the pipeline's
-/// rasterization sample count, read from the `SpecKey::SampleCount` constant. Another operand has
-/// no established meaning and is refused.
+/// `get_num_samples()`: the call with operand 0, as Metal's header spells it, or with none, as it
+/// did up to Metal 2.0, is the pipeline's rasterization sample count, read from the
+/// `SpecKey::SampleCount` constant. Another operand has no established meaning and is refused.
 fn num_samples(
     cx: &mut SelectCx<'_>,
     inst: &Inst,
     args: &[Value],
 ) -> Result<FragmentStrategy, Error> {
-    let zero = match args {
-        [Value::Const(c)] => matches!(
-            cx.entry.module.consts().get(*c).map(|k| &k.value),
-            Some(Const::Int(0) | Const::Null)
-        ),
+    let read = match args {
+        [] => true,
+        [operand] => cx.entry.module.int(*operand) == Some(0),
         _ => false,
     };
-    if !zero {
+    if !read {
         return Err(not_lowered());
     }
     let form = form_on(cx.entry, cx.profile, inst.ty)?;
     if !form.is_int() || form.lanes != 1 {
         return Err(cx.invariant("get_num_samples does not return a scalar integer"));
     }
-    cx.facts.insert(RuntimeFact::SampleCount);
     Ok(FragmentStrategy::NumSamples(form))
+}
+
+/// Where sample `index` of the pass lies, from `PushField::SamplePositions`: two samples a word,
+/// four words, so the index's low 3 bits name a sample and no other is read. A sixteenth of a small
+/// integer is exact.
+fn sample_position(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    index: SValue,
+) -> BResult<SValue> {
+    let f32_ = fb.f32_ty()?;
+    let positions = cx.push_field(fb, PushField::SamplePositions)?;
+    let (sixteenths, byte) = sample_sixteenths(fb, positions, index)?;
+    let sixteenth = Form {
+        held: Held::Float(FloatFmt::F32),
+        lanes: 1,
+    };
+    let sixteenth = ops::fsplat(fb, sixteenth, 0.0625)?;
+    let mut lanes = Vec::with_capacity(2);
+    for lane in sixteenths {
+        let units = fb.binary(BinOp::BitwiseAnd, lane, byte)?;
+        let units = fb.convert(ConvOp::ConvertUToF, units, f32_)?;
+        lanes.push(fb.binary(BinOp::FMul, units, sixteenth)?);
+    }
+    let v2 = fb.module().ty(SType::Vector { elem: f32_, len: 2 })?;
+    fb.composite_construct(v2, &lanes)
+}
+
+/// The `x` and `y` of sample `index` of the pass, a `u32`, in sixteenths of a pixel from its
+/// upper-left corner, each the low byte of a `u32`, and the mask of that byte, from `positions`,
+/// the value of `PushField::SamplePositions` ([`sample_position`]).
+pub(crate) fn sample_sixteenths(
+    fb: &mut FunctionBuilder<'_>,
+    positions: SValue,
+    index: SValue,
+) -> BResult<([SValue; 2], SValue)> {
+    let k = |fb: &mut FunctionBuilder<'_>, n: u32| fb.u32_value(n);
+    let words = fb.composite_extract(positions, &[0])?;
+    let (one, three, seven) = (k(fb, 1)?, k(fb, 3)?, k(fb, 7)?);
+    let index = fb.binary(BinOp::BitwiseAnd, index, seven)?;
+    let word = fb.binary(BinOp::ShiftRightLogical, index, one)?;
+    let word = fb.vector_extract_dynamic(words, word)?;
+    let half = fb.binary(BinOp::BitwiseAnd, index, one)?;
+    let four = k(fb, 4)?;
+    let shift = fb.binary(BinOp::ShiftLeftLogical, half, four)?;
+    let sample = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
+    let eight = fb.binary(BinOp::ShiftLeftLogical, one, three)?;
+    let y = fb.binary(BinOp::ShiftRightLogical, sample, eight)?;
+    let byte = k(fb, 0xff)?;
+    Ok(([sample, y], byte))
 }
 
 /// Emit strategy `s` of instruction `at` into the open block.
@@ -818,13 +933,19 @@ pub fn emit(
             let Some(result) = cx.plan.values.inst(at) else {
                 return Err(cx.fail(format!("{at:?} is out of range")));
             };
-            let u32_ = fb.module().ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?;
+            let u32_ = fb.uint_ty(32)?;
             let c = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
             let x = fb.module().const_value(c)?;
             let x = ops::mask(fb, *form, x)?;
+            cx.define(result, x);
+            Ok(())
+        }
+        FragmentStrategy::SamplePosition(index) => {
+            let Some(result) = cx.plan.values.inst(at) else {
+                return Err(cx.fail(format!("{at:?} is out of range")));
+            };
+            let index = cx.operand(fb, *index)?;
+            let x = sample_position(cx, fb, index)?;
             cx.define(result, x);
             Ok(())
         }

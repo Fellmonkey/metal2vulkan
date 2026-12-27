@@ -22,7 +22,10 @@
 #       terminates at its slow-timeout prints every thread's stack, with its output, first.
 #   lavapipe-image replay [--env NAME=VALUE]... CONFORMANCE
 #       Run the conformance suite's replay leg (CONFORMANCE replay --cpu) in the image, with
-#       LP_NUM_THREADS=1 and each --env as for `run`.
+#       LP_NUM_THREADS=1 and each --env as for `run`: four processes at once, each with a part of
+#       the cases (--part). A process grows with the cases it has replayed, so the parts are 16.
+#       Each names its cases as they start; the reports follow the last part. Fail where a part
+#       fails.
 #   lavapipe-image budgets ARCHIVE [ARG]...
 #       Run the instruction-budget gate (../instruction-budgets) over the nextest archive
 #       ARCHIVE, a release build of the runtime's tests under `--cfg m2v_cpu_icd`, in the image,
@@ -60,11 +63,11 @@
 #
 # Every download is `curl -A curl` of an exact URL on archive.archlinux.org: the tarball, and the
 # date's package databases and packages, which pacman fetches through the same command
-# (XferCommand). Downloads are kept under ~/.cache/m2v-lavapipe-image (CI caches that directory,
-# keyed on ./pin), so a run whose pin has not moved downloads nothing. The fetched tree lives
-# there and in the container runtime's own store, and never on the host build's path: the tests
-# are built on the host and only run in the image. Linux x86-64 only; the container runtime is
-# docker, else podman.
+# (XferCommand). Downloads are kept in the directory LAVAPIPE_IMAGE_CACHE names, else under
+# ~/.cache/m2v-lavapipe-image (CI caches that one, keyed on ./pin), so a run whose pin has not
+# moved downloads nothing. The fetched tree lives there and in the container runtime's own store,
+# and never on the host build's path: the tests are built on the host and only run in the image.
+# Linux x86-64 only; the container runtime is docker, else podman.
 #
 # Every container is held to the share of the job that runs it, since the container runtime runs
 # it outside that job's processes: LAVAPIPE_IMAGE_MEMORY (docker's form, such as 24g) bounds its
@@ -75,7 +78,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 root=$(cd "$here/../.." && pwd -P)
 ledger=$root/crates/metal2vulkan-conformance/known-gaps-rt.tsv
-cache=$HOME/.cache/m2v-lavapipe-image
+cache=${LAVAPIPE_IMAGE_CACHE:-$HOME/.cache/m2v-lavapipe-image}
 
 die() {
     echo "lavapipe-image: $*" >&2
@@ -351,6 +354,7 @@ nextest)
         cp "$filters" "$kept"
         while read -r binary test; do
             set_line="binary_id(=$binary) & test(=$test)"
+            grep -qxF "$set_line" "$kept" || continue
             echo "lavapipe-image: skipped $binary $test: it needs a dma-buf export, and the containers get no /dev/udmabuf"
             grep -vxF "$set_line" "$kept" >"$kept.next" || true
             mv "$kept.next" "$kept"
@@ -392,7 +396,33 @@ replay)
             [[ " $(echo $skipped) " == *" $name "* ]] || cases+=("$name")
         done < <("$conformance" cases)
     fi
-    run --env LP_NUM_THREADS=1 ${options[@]+"${options[@]}"} -- "$conformance" replay --cpu "${cases[@]}"
+    # In the container. The count of the cases the device lacks a feature for is the parts' sum.
+    run --env LP_NUM_THREADS=1 ${options[@]+"${options[@]}"} -- bash -c '
+        conformance=$1 parts=16 at_once=4 status=0 lacking= pids=()
+        shift
+        out=$(mktemp -d)
+        for ((first = 1; first <= at_once; first++)); do
+            (
+                status=0
+                for ((k = first; k <= parts; k += at_once)); do
+                    "$conformance" replay --cpu --part "$k/$parts" "$@" >"$out/$k" || status=$?
+                done
+                exit "$status"
+            ) &
+            pids+=($!)
+        done
+        for pid in "${pids[@]}"; do
+            wait "$pid" || status=$?
+        done
+        for ((k = 1; k <= parts; k++)); do
+            echo "lavapipe-image: replay, part $k of $parts:"
+            sed "/^M2V-MATRIX metric conformance.lacks_feature /d" "$out/$k"
+            count=$(sed -n "s/^M2V-MATRIX metric conformance.lacks_feature //p" "$out/$k")
+            [ -z "$count" ] || lacking=$((lacking + count))
+        done
+        [ -z "$lacking" ] || echo "M2V-MATRIX metric conformance/lacks_feature $lacking"
+        exit "$status"
+    ' bash "$conformance" "${cases[@]}"
     ;;
 budgets)
     shift

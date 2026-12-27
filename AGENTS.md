@@ -59,7 +59,7 @@ order, and a lower one never overrides a higher one.
    its identity, environment and policy-switch items for `metal2vulkan-runtime`, where the
    driver-bug table is `src/driver_bugs.rs`, made with its first row. One form means one form per
    Vulkan capability: where the floor cannot require a feature, that feature's query may choose a
-   second form, for the twenty-nine below only. A second form chosen by anything else is not allowed.
+   second form, for the thirty below only. A second form chosen by anything else is not allowed.
    Each form's mechanics, its figures and the known gaps it records are in the runtime README's
    sections its row links; its row carries its ruling date.
 
@@ -92,7 +92,8 @@ order, and a lower one never overrides a higher one.
    | Memoryless textures on transient memory (ruled 12-20) | a lazily allocated memory type (`VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT`) the texture's transient image can use | [Textures](crates/metal2vulkan-runtime/README.md#textures), [Known gaps of textures](crates/metal2vulkan-runtime/README.md#known-gaps-of-textures) |
    | Vertex attributes the vertex shader fetches (ruled 12-20, widened 12-21) | a layout past `maxVertexInputBindingStride` or `maxVertexInputAttributeOffset`, or one the portability subset's vertex rules refuse; or an attribute whose scaled format (`USCALED` or `SSCALED`) the device's format query does not offer as a vertex buffer | [Render pipeline states](crates/metal2vulkan-runtime/README.md#render-pipeline-states) |
    | The unswizzled fetch tail of set 1 (ruled 12-20) | the update-after-bind limits holding set 1 with the tail, and the descriptor-set layout support query taking it | [Set 1 and index grants](crates/metal2vulkan-runtime/README.md#set-1-and-index-grants) |
-   | The shader's blend for a `BGR10_XR` target whose colour's destination factor is the source's colour or one minus it, without dual-source blending (ruled 12-20) | `dualSrcBlend` absent, with the attachment feedback loop or ordered colour input reads within a draw; absent with neither, the `FramebufferFetch` refusal | [Known gaps of textures](crates/metal2vulkan-runtime/README.md#known-gaps-of-textures) |
+   | The shader's blend for a `BGR10_XR` or `BGRA10_XR` target whose destination factor needs a second output from the shader (the source's colour or one minus it; on `BGRA10_XR` also the source's alpha or one minus it), without dual-source blending (ruled 12-20, widened 12-22) | `dualSrcBlend` absent, with the attachment feedback loop or ordered colour input reads within a draw; absent with neither, the `FramebufferFetch` refusal | [Known gaps of textures](crates/metal2vulkan-runtime/README.md#known-gaps-of-textures) |
+   | Indirect commands as plain indirect draws over their records (ruled 12-22) | `VK_EXT_device_generated_commands` with `VK_KHR_maintenance5` absent, with `multiDrawIndirect` and `drawIndirectCount`, and the floor's `shaderDrawParameters` and `drawIndirectFirstInstance`; absent without those, the `Extension` refusal | [Indirect command buffers](crates/metal2vulkan-runtime/README.md#indirect-command-buffers), [Draws over the records](crates/metal2vulkan-runtime/README.md#draws-over-the-records), [Known gaps of indirect command buffers](crates/metal2vulkan-runtime/README.md#known-gaps-of-indirect-command-buffers) |
    | Capture and replay (ruled 12-22) | the device's `bufferDeviceAddressCaptureReplay`, and no driver-bug row `DriverBug::CaptureReplay`; for an import of dma-bufs, whose buffer is then a sparse one, also the external buffer query for a dma-buf and a sparse buffer made with the capture-replay flag | [Capture and replay](crates/metal2vulkan-runtime/README.md#capture-and-replay), [Replaying a block's address](crates/metal2vulkan-runtime/README.md#replaying-a-blocks-address), [Imported blocks](crates/metal2vulkan-runtime/README.md#imported-blocks) |
 
 3. **Native-like speed.** Structure decides speed: driver-owned memory, optimal images in real
@@ -158,7 +159,9 @@ other identity key.
 - a name key;
 - a policy switch, or a second permanent form behind a switch;
 - a device check;
-- a check that runs beside the program's work, device-start self-checks included;
+- a check that runs beside the program's work, device-start self-checks included, the crash check
+  excepted (ruled 12-23): one command buffer that does no work, sent when the oldest work has
+  completed nothing for 5 seconds, and again each 5 seconds until something completes;
 - a ledger row.
 
 **Thresholds.** No performance lane below 5% on a guest-visible workload. A single-vendor
@@ -255,6 +258,15 @@ has the commands.
   `--reclassify-all` census, then a warm pass with zero source reads. After a feature change, its
   focused audit over the whole selected family. After translation changes, a fresh translation
   census where the corpus is available. Corpus-wide claims need corpus-wide results.
+- **The conformance suite stays current** (ruled 12-24). A change that mends what a Metal program
+  observes, or builds what was refused, lands with a case of `crates/metal2vulkan-conformance` that
+  compares that very behaviour with Metal's recorded answer: red without the change, green with it.
+  A shader's result may be held by an authored case of `crates/metal2vulkan-validation` qualified on
+  Metal instead. A device test of our own is no substitute: it states our belief, not Metal's
+  answer. Where no case can hold the behaviour, the commit says why in one of these words: `driver`
+  (a driver's fault), `race` (timing no deterministic program gives), `no-oracle` (Metal's answer is
+  undefined or no program can read it), `native` (the device's own answer, rule 1), `host` (it needs
+  what no test machine has).
 - **Authored evidence is execution.** Qualify a case on Metal, run the Vulkan candidate and compare
   the observations. A stored observation, a valid module or a manifest alone proves nothing.
 
@@ -371,7 +383,7 @@ When chasing a hang, read the whole nextest output; do not pipe it through `head
   and 200, and a fill-past-capacity test for every cache.
 - Every fixed regression adds a test that runs on a GPU, red before the fix and green after. Where
   no such test can hold it, it adds its replay snippet or its budget, and the commit says why.
-- Lanes are cut by feature, never by vendor; at most six agents.
+- Lanes are cut by feature, never by vendor; at most fifteen agents.
 
 ## Code style
 
@@ -424,6 +436,12 @@ When chasing a hang, read the whole nextest output; do not pipe it through `head
   - lint: fmt, clippy plain, with `--cfg m2v_gpu` and with `--cfg m2v_cpu_icd`, and clippy for
     `x86_64-pc-windows-gnullvm` and `x86_64-pc-windows-msvc`; and the private-items Rustdoc;
   - a change that alters behaviour: its test, red at the commit before the fix and green after;
+  - a change to what a Metal program observes: its conformance case (Validation coverage), recorded on
+    Metal, and the full `conformance replay` on lavapipe. Each commit that changes a published
+    crate's `src/` outside its tests says so in one line of its message: `Conformance: CASE ...`,
+    `Conformance: none, WORD: why`, or `Conformance: unchanged` where no Metal program can see the
+    change. A pull request's merge says it for the pull request. The landing script refuses a branch
+    with a commit that has no such line;
   - a device-shaped path lavapipe cannot take: the full `--cfg m2v_gpu` runtime suite with the
     validation layer on a real card, one card per vendor where the path differs by vendor; a
     change to when memory is made or freed always takes one card per vendor;

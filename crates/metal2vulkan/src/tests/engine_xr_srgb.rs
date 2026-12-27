@@ -1,20 +1,17 @@
-//! Functions lowered for a `BGR10_XR_sRGB` texture (`lower::texture::extended_unorm`): at a slot
+//! Functions lowered for a `BGR10_XR_sRGB` or `BGRA10_XR_sRGB` texture (`lower::texture::extended_unorm`): at a slot
 //! (`LoweringInputs::xr_srgb_slots`), the owned fixture `fpv_swizzled_reads`'s read, sample through
 //! a runtime sampler and gathers of texture slot 0; through a handle
 //! (`LoweringInputs::xr_srgb_handles`), `a4_heap_sample`'s samples of an argument buffer's texture.
 //! A function lowered without them holds no sRGB transfer
 //! (`engine_sampler::a_float_sample_site_calls_no_srgb_transfer`), and one lowered under
 //! `LoweringInputs::no_extended_slots` maps no code at a slot at all.
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
 
 use crate::lower::select::LowerInputs;
 use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
-use crate::pipeline::testing::{compile_with, engine_dir, link_and_validate, AssembleError};
+use crate::pipeline::testing::{compile_with, engine_dir, engine_fixture, link_and_validate};
 use crate::pipeline::PrecisionNote;
 use crate::spirv::testing::committed_profiles;
 
-use super::engine_mesh::fixture;
 use super::engine_sampler::{opcodes, pow_calls};
 use crate::spv::Op;
 
@@ -34,9 +31,7 @@ const SLOT: SlotRef = SlotRef {
 /// transfer and the filter, and neither `DeviceSampleLevel` (the kernel takes no derivative).
 #[test]
 fn a_slot_bound_to_a_bgr10_xr_srgb_texture_decodes_its_transfer() {
-    let Some(bc) = fixture("fpv_swizzled_reads") else {
-        return;
-    };
+    let bc = engine_fixture("fpv_swizzled_reads");
     let mut named = LowerInputs::new();
     named.xr_srgb_slots.insert(SLOT);
     let mut elsewhere = LowerInputs::new();
@@ -67,15 +62,42 @@ fn a_slot_bound_to_a_bgr10_xr_srgb_texture_decodes_its_transfer() {
     assert!(ran > 0);
 }
 
+/// The number of gathers whose decoded texels are rounded before the dot product weighs them.
+/// Without that rounding a white footprint can filter to one step above 1.
+fn rounded_gathers(words: &[u32]) -> usize {
+    use crate::spirv_binary::{parse_bytes, Operand};
+    use crate::spv::Decoration;
+    let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let module = parse_bytes(&bytes).expect("parse");
+    let mut rounded = Vec::new();
+    let mut products = Vec::new();
+    let mut count = 0;
+    for i in &module.instructions {
+        match (i.opcode, i.result_id, i.operands.as_slice()) {
+            (Op::Decorate, _, [Operand::IdRef(id), Operand::Word(d)])
+                if *d == Decoration::NoContraction as u32 =>
+            {
+                rounded.push(*id)
+            }
+            (Op::FMul, Some(id), _) if rounded.contains(&id) => products.push(id),
+            (Op::Dot, _, [Operand::IdRef(a), Operand::IdRef(b)])
+                if products.contains(a) || products.contains(b) =>
+            {
+                count += 1
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
 /// `fpv_swz_sample`, whose sampler is bound at a slot, holds the filter its
 /// `LoweringInputs::xr_srgb_state` asks: none where no bound sampler filters, one of the common state
 /// that gathers its footprint, or one of any state, which loops over the texels and gathers none.
 #[test]
 fn a_function_holds_the_filter_its_bound_state_asks() {
     use crate::pipeline::{XrSrgbSamplers, XrSrgbState};
-    let Some(bc) = fixture("fpv_swizzled_reads") else {
-        return;
-    };
+    let bc = engine_fixture("fpv_swizzled_reads");
     for (stem, p) in committed_profiles().expect("profiles") {
         for (channels, samplers, want) in [
             (true, XrSrgbSamplers::Unfiltered, (0, 0)),
@@ -98,6 +120,7 @@ fn a_function_holds_the_filter_its_bound_state_asks() {
             let count = |op: Op| ops.iter().filter(|&&o| o == op as u16).count();
             let holds = (count(Op::ImageGather), count(Op::LoopMerge));
             assert_eq!(holds, want, "{what}");
+            assert_eq!(rounded_gathers(&a.module.words), want.0, "{what}");
             assert_eq!(pow_calls(&a.module.words), (1, 1), "{what}");
         }
     }
@@ -105,7 +128,8 @@ fn a_function_holds_the_filter_its_bound_state_asks() {
 
 /// `XrSrgbState::of` of a texture's swizzle and levels and of the samplers bound: each fact of the
 /// common state alone takes it from it, one sampler of several for all, and a sampler that filters
-/// nothing says nothing of the others.
+/// nothing says nothing of the others. A `BGRA10_XR_sRGB` texture is never of the common state,
+/// even one whose swizzle reads alpha as 1: its fields are 16 bits wide.
 #[test]
 fn a_bound_state_is_common_only_where_every_filtering_sampler_is() {
     use crate::bind::state::SamplerDescriptor;
@@ -179,11 +203,19 @@ fn a_bound_state_is_common_only_where_every_filtering_sampler_is() {
         bound([(plain, 3), (plain, 1)]),
         (true, false, Samplers::Common)
     );
+    for alpha in [TextureSwizzle::Alpha, TextureSwizzle::One] {
+        let swizzle = TextureSwizzleChannels {
+            alpha,
+            ..TextureSwizzleChannels::DEFAULT
+        };
+        let wide = TextureWord::of(PixelFormat::BGRA10XRSRGB, swizzle).expect("a texture of it");
+        assert_eq!(bound([(plain, 1), (wide, 1)]), (false, true, Samplers::Any));
+    }
 }
 
 /// `hnq_half_layer_composite` with `n` implicit-level samples of its texture slot 0 in place of its
 /// one, each at a coordinate of its own, added up.
-fn samples_of_slot_0(n: u32) -> Option<Vec<u8>> {
+fn samples_of_slot_0(n: u32) -> Vec<u8> {
     let path = engine_dir().join("hnq_half_layer_composite.ll");
     let text = std::fs::read_to_string(path).expect("the fixture");
     let at = text.find("  %40 = tail call").expect("the sample");
@@ -208,14 +240,7 @@ fn samples_of_slot_0(n: u32) -> Option<Vec<u8>> {
         all += &format!("  %sum{i} = fadd <4 x half> %sum{last}, %v{i}\n");
     }
     all += &format!("  %41 = fadd <4 x half> %sum{}, zeroinitializer\n", n - 1);
-    match metal2vulkan_devtools::llvm_assemble_text(&(all + rest)) {
-        Ok(bitcode) => Some(bitcode),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {n} samples: {why}"),
-    }
+    metal2vulkan_devtools::llvm_assemble_text(&(all + rest))
 }
 
 /// A fragment function of `n` implicit-level samples of one texture slot through a runtime sampler,
@@ -232,9 +257,7 @@ fn a_function_past_the_cap_keeps_the_devices_filter_at_every_sample() {
         ..SLOT
     });
     for n in [1, 2, MOST_SITES, MOST_SITES + 1, 2 * MOST_SITES] {
-        let Some(bc) = samples_of_slot_0(n) else {
-            return;
-        };
+        let bc = samples_of_slot_0(n);
         for (stem, p) in committed_profiles().expect("profiles") {
             let what = format!("{n} samples on {stem}");
             let compiled = |inputs: &LowerInputs| {
@@ -269,10 +292,10 @@ fn a_function_past_the_cap_keeps_the_devices_filter_at_every_sample() {
 /// lowers to without it, word for word.
 #[test]
 fn xr_srgb_handles_decode_only_a_function_that_reaches_textures_through_handles() {
-    let (Some(heap), Some(slots)) = (fixture("a4_heap_sample"), fixture("fpv_swizzled_reads"))
-    else {
-        return;
-    };
+    let (heap, slots) = (
+        engine_fixture("a4_heap_sample"),
+        engine_fixture("fpv_swizzled_reads"),
+    );
     let mut ran = [0; 4];
     for (stem, p) in committed_profiles().expect("profiles") {
         for (bits, ran) in ran.iter_mut().enumerate() {
@@ -319,9 +342,10 @@ fn xr_srgb_handles_decode_only_a_function_that_reaches_textures_through_handles(
 fn no_extended_textures_drops_the_map_at_unnamed_slots_and_handles_alone() {
     /// The literal word of the map's first product, `extended_unorm`'s `KH`.
     const STEP: u32 = 0x3b00_8000;
-    let (Some(bc), Some(heap)) = (fixture("fpv_swizzled_reads"), fixture("a4_heap_sample")) else {
-        return;
-    };
+    let (bc, heap) = (
+        engine_fixture("fpv_swizzled_reads"),
+        engine_fixture("a4_heap_sample"),
+    );
     let with = |inputs: &LowerInputs| {
         let mut uncoded = inputs.clone();
         uncoded.no_extended_slots = true;

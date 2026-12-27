@@ -165,6 +165,41 @@ impl std::fmt::Display for Unfired {
     }
 }
 
+/// What a run used of one allowance: a bound no venue comes near is one to bring down.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Used {
+    /// The allowance's path, as the case wrote it.
+    pub path: String,
+    /// What the case loosened.
+    pub how: Loosening,
+    /// What the case named to justify it, in words.
+    pub justified_by: String,
+    /// How many differences it let through: values, elements of a region, or notices of its code.
+    pub count: usize,
+    /// The largest of them, in the measure of the bound ([`Allowance::apart`]).
+    pub largest: Option<f64>,
+}
+
+impl Used {
+    fn none_of(allowance: &Allowance) -> Used {
+        Used {
+            path: allowance.path.clone(),
+            how: allowance.loosening.clone(),
+            justified_by: allowance.justified_by.describe(),
+            count: 0,
+            largest: None,
+        }
+    }
+
+    fn by(&mut self, apart: Option<f64>) {
+        self.count += 1;
+        self.largest = match (self.largest, apart) {
+            (Some(held), Some(found)) => Some(held.max(found)),
+            (held, found) => held.or(found),
+        };
+    }
+}
+
 /// What comparing one run against its recording found.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Comparison {
@@ -181,6 +216,8 @@ pub struct Comparison {
     pub bad_allowances: Vec<BadAllowance>,
     /// Allowances nothing on this run needed ([`Unfired`]). Reported, never fatal.
     pub unfired: Vec<Unfired>,
+    /// What the run used of each allowance the case names, in their order.
+    pub used: Vec<Used>,
     /// How many allowances the case named, so a report can say "none of 2" rather than only "2".
     pub named: usize,
 }
@@ -257,6 +294,9 @@ pub fn compare_run(
                     other => other,
                 }
             }
+            justification @ crate::allowance::Justification::AnyDegradation(codes) => {
+                justification.unjustified(&Offered::new(codes, offered.metal_validation))
+            }
             // A venue's own answer is checked where it fires, as a notice is: on a venue that
             // presents Metal's compression it holds nowhere, and naming it is no fault there.
             justification => justification
@@ -277,13 +317,13 @@ pub fn compare_run(
         .cloned()
         .chain(crate::replay::native_note_declarations())
         .collect();
-    let mut fired = vec![false; every.len()];
+    let mut used: Vec<Used> = every.iter().map(Used::none_of).collect();
     // The complement of the walk at the notices site, and the suite's central claim rests on it:
     // every notice our side announced must be one the case names or the suite declares, and a
     // declaration fires on its own code. Without it a case that declared any single notice could
     // not fail at that site at all, and its second declaration could never fire (see
     // [`notice_declarations`]).
-    for undeclared in notice_declarations(ours, &every, &mut fired) {
+    for undeclared in notice_declarations(ours, &every, &mut used) {
         found.divergences.push(undeclared);
     }
     let mut walk = Walk {
@@ -292,7 +332,7 @@ pub fn compare_run(
         offered,
         stopped,
         device_gaps: &ours.device_gaps,
-        fired: &mut fired,
+        used: &mut used,
         found: &mut found,
     };
     walk.node("", &metal.root, &ours.root, false);
@@ -300,9 +340,15 @@ pub fn compare_run(
     // counted rather than failed, and the justification is re-read here without the exemption the
     // up-front check gives a notice, because "the tolerance fired nowhere and the notice was never
     // announced" is the one shape nothing else in the suite can say.
-    found.named = allowances.len();
-    for (allowance, fired) in allowances.iter().zip(&fired) {
-        if *fired {
+    // A bound the specifications state is no such claim (`Justification::AnyDegradation`).
+    let claim = |allowance: &Allowance| {
+        let bound = &allowance.justified_by;
+        !matches!(bound, crate::allowance::Justification::AnyDegradation(_))
+    };
+    found.named = allowances.iter().filter(|held| claim(held)).count();
+    used.truncate(allowances.len());
+    for (allowance, used) in allowances.iter().zip(&used) {
+        if used.count > 0 || !claim(allowance) {
             continue;
         }
         found.unfired.push(Unfired {
@@ -315,11 +361,12 @@ pub fn compare_run(
                 .map(|why| why.to_string()),
         });
     }
+    found.used = used;
     found
 }
 
 /// Hold the case's notice declarations to the notices our run announced, two ways: a divergence for
-/// every code we announced that the case names nowhere, and `fired` set for every declaration whose
+/// every code we announced that the case names nowhere, and a use noted for every declaration whose
 /// own code was announced.
 ///
 /// **Why this is a check of its own, and not something the walk does.** A notice declaration is an
@@ -339,7 +386,7 @@ pub fn compare_run(
 ///   permanently dead allowance, and the only thing that said so was the unfired counter. A
 ///   declaration now fires on **its own** code being announced, which is what it claims.
 ///
-/// `fired` is only set for an allowance that **covers the site that announced the code**: a
+/// A use is only noted for an allowance that **covers the site that announced the code**: a
 /// tolerance at a value site justified by a notice is a claim about a value, and whether it fired
 /// is the walk's question, not this one. So a notice-level allowance whose code no run announces
 /// still reads as never fired ([`Unfired`]).
@@ -352,7 +399,7 @@ pub fn compare_run(
 fn notice_declarations(
     ours: &Transcript,
     allowances: &[Allowance],
-    fired: &mut [bool],
+    used: &mut [Used],
 ) -> Vec<Divergence> {
     let code_of = |allowance: &Allowance| match &allowance.justified_by {
         crate::allowance::Justification::Degradation(code) => Some(code.clone()),
@@ -365,7 +412,7 @@ fn notice_declarations(
             if code_of(allowance).as_deref() == Some(announced.code.as_str())
                 && allowance.covers(&announced.path)
             {
-                fired[at] = true;
+                used[at].by(None);
             }
         }
         if declared.contains(&announced.code) {
@@ -428,9 +475,9 @@ struct Walk<'a> {
     /// The sites our side said the venue honestly lacks ([`Transcript::device_gaps`]), so a
     /// refusal there is read as the device's gap and not as ours.
     device_gaps: &'a [(String, String)],
-    /// One flag per allowance: whether the walk used it to justify a difference, or named it as
-    /// what documents a refusal. What stays false is an allowance this run never needed.
-    fired: &'a mut [bool],
+    /// What the walk used of each allowance, to justify a difference or as what documents a refusal.
+    /// One of no use is an allowance this run never needed.
+    used: &'a mut [Used],
     found: &'a mut Comparison,
 }
 
@@ -552,14 +599,28 @@ impl Walk<'_> {
                 return false;
             }
         }
-        if metal.is_absent() {
-            // A recording taken digest-first holds the digest alone: the digests matched above,
-            // and there is no recorded value to compare against. A branch's own value is absent
-            // too, and its children are compared by the caller.
-            return false;
-        }
-        if ours.is_absent() && metal.digest.is_some() {
-            return false;
+        if metal.is_absent() || ours.is_absent() {
+            match (&metal.digest, &ours.digest) {
+                // A side that holds the digest alone is compared by it: the digests matched above.
+                (Some(_), Some(_)) => return false,
+                // Nothing of the site's own on either side: a branch, whose children the caller
+                // compares, or an answer of nil that both sides gave. Where one side alone holds a
+                // value, the values below differ.
+                (None, None) => {}
+                (recorded, taken) => {
+                    let hex = |digest: &Option<crate::transcript::Digest>| {
+                        (digest.as_ref()).map_or("none".to_owned(), |digest| digest.hex.clone())
+                    };
+                    self.found.divergences.push(Divergence::new(
+                        path,
+                        DivergenceKind::Digest {
+                            metal: hex(recorded),
+                            ours: hex(taken),
+                        },
+                    ));
+                    return false;
+                }
+            }
         }
         match (&metal.shape, &ours.shape) {
             (Shape::Bytes(layout), _) | (_, Shape::Bytes(layout)) => {
@@ -599,7 +660,7 @@ impl Walk<'_> {
         // past it, so stopping early would have reported a bound that is not one.
         let mut count = 0usize;
         let mut largest: Option<f64> = None;
-        let mut first: Option<ElementAt> = None;
+        let mut ends: Option<(ElementAt, ElementAt)> = None;
         for image in 0..layout.images {
             for row in 0..layout.rows {
                 for index in 0..layout.row_elements {
@@ -629,18 +690,22 @@ impl Walk<'_> {
                         (Some(held), Some(found)) => Some(held.max(found)),
                         (held, found) => held.or(found),
                     };
-                    first = first.or(Some(ElementAt {
+                    let here = ElementAt {
                         image,
                         row,
                         index,
                         at,
                         metal: expected,
                         ours: actual,
-                    }));
+                    };
+                    ends = Some(match ends {
+                        None => (here.clone(), here),
+                        Some((first, _)) => (first, here),
+                    });
                 }
             }
         }
-        if let Some(first) = first {
+        if let Some((first, last)) = ends {
             self.found.divergences.push(Divergence::new(
                 path,
                 DivergenceKind::Element {
@@ -648,6 +713,7 @@ impl Walk<'_> {
                     count,
                     largest,
                     first,
+                    last,
                 },
             ));
             return;
@@ -858,17 +924,13 @@ impl Walk<'_> {
                 }
             }
             _ if metal.kind() != ours.kind() => self.mismatched_kind(path, metal, ours),
-            _ => {
-                if !self.allowed(path, metal, ours) {
-                    self.found.divergences.push(Divergence::new(
-                        path,
-                        DivergenceKind::Value {
-                            metal: metal.clone(),
-                            ours: ours.clone(),
-                        },
-                    ));
-                }
-            }
+            _ => self.found.divergences.push(Divergence::new(
+                path,
+                DivergenceKind::Value {
+                    metal: metal.clone(),
+                    ours: ours.clone(),
+                },
+            )),
         }
     }
 
@@ -917,7 +979,7 @@ impl Walk<'_> {
         {
             match allowance.justified_by.unjustified(&self.offered) {
                 None => {
-                    self.fired[at] = true;
+                    self.used[at].by(None);
                     documented_by = Some(allowance.justified_by.describe());
                     break;
                 }
@@ -1010,7 +1072,7 @@ impl Walk<'_> {
             }
             return false;
         };
-        self.fired[at] = true;
+        self.used[at].by(allowance.apart(metal, ours));
         let difference = crate::allowance::difference(metal, ours);
         match self.found.announced.iter_mut().find(|held| {
             held.path == path && held.justified_by == allowance.justified_by.describe()

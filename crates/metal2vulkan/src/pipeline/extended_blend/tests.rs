@@ -228,10 +228,78 @@ fn srgb_blends_only_fetch_when_the_rgb_equation_reads_the_destination() {
                     (false, true) => Some(ShaderBlend::Fetch),
                     (false, false) => Some(ShaderBlend::Source),
                 };
-                assert_eq!(shader_blend(pf, &b), want, "{b:?}");
+                assert_eq!(shader_blend(pf, &b, false), want, "{b:?}");
                 assert_eq!(covered(pf, &b), replace, "{b:?}");
                 for linear in [PixelFormat::BGRA10XR, PixelFormat::RGB10A82PXR10] {
-                    assert_eq!(shader_blend(linear, &b), None, "{linear:?} {b:?}");
+                    assert_eq!(shader_blend(linear, &b, false), None, "{linear:?} {b:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Every factor pair and operation in each BGRA equation. Compare the shader
+/// choice with the independent code-space model and which factors need the destination.
+#[test]
+fn bgra10_xr_blends_in_the_function_only_when_the_codes_cannot() {
+    use BlendFactor as F;
+    use BlendOperation as O;
+    let pf = PixelFormat::BGRA10XR;
+    let source = |f| {
+        matches!(
+            f,
+            F::Zero
+                | F::One
+                | F::SourceColor
+                | F::OneMinusSourceColor
+                | F::SourceAlpha
+                | F::OneMinusSourceAlpha
+        )
+    };
+    let destination = |f| {
+        matches!(
+            f,
+            F::DestinationColor
+                | F::OneMinusDestinationColor
+                | F::DestinationAlpha
+                | F::OneMinusDestinationAlpha
+        )
+    };
+    let available = |f| source(f) || destination(f) || f == F::SourceAlphaSaturated;
+    let identity = blend(F::One, F::Zero, O::Add);
+    for &s in F::ALL {
+        for &d in F::ALL {
+            for &op in O::ALL {
+                let both = blend(s, d, op);
+                let (src, dst, op) = (both.source_rgb, both.destination_rgb, both.rgb_operation);
+                for alpha in [false, true] {
+                    let mut b = identity;
+                    if alpha {
+                        b.source_alpha = src;
+                        b.destination_alpha = dst;
+                        b.alpha_operation = op;
+                    } else {
+                        b.source_rgb = src;
+                        b.destination_rgb = dst;
+                        b.rgb_operation = op;
+                    }
+                    let extrema = matches!(op, O::Min | O::Max);
+                    let codes = extrema || (op != O::ReverseSubtract && source(src) && source(dst));
+                    assert_eq!(covered(pf, &b), codes, "{b:?}");
+                    for dual in [false, true] {
+                        let fixed = codes && (extrema || dual || matches!(dst, F::One | F::Zero));
+                        let want = if fixed || !available(src) || !available(dst) {
+                            None
+                        } else if dst != F::Zero
+                            || destination(src)
+                            || (src == F::SourceAlphaSaturated && !alpha)
+                        {
+                            Some(ShaderBlend::Fetch)
+                        } else {
+                            Some(ShaderBlend::Source)
+                        };
+                        assert_eq!(shader_blend(pf, &b, dual), want, "{b:?} dual {dual}");
+                    }
                 }
             }
         }
@@ -244,7 +312,9 @@ fn srgb_blends_only_fetch_when_the_rgb_equation_reads_the_destination() {
 /// factors: with it, Vulkan's blend of the codes, which covers each of them and reads the
 /// destination factor from a second output (`SRC1_COLOR` or its complement, with the second
 /// output's lanes); without it, the function's ([`shader_blend`]: a fetch of the destination),
-/// with no Vulkan blend. Every other `BGR10_XR` blend is the same on both: Vulkan's, or refused.
+/// with no Vulkan blend. Each other blend is the same on both devices, including equations
+/// that need decoded channels or reverse subtraction. A constant or a second Metal source
+/// stays outside the function's blend.
 #[test]
 fn bgr10_xr_blends_of_the_source_color_are_dual_source_or_the_functions() {
     use vk::BlendFactor as V;
@@ -252,8 +322,11 @@ fn bgr10_xr_blends_of_the_source_color_are_dual_source_or_the_functions() {
     use BlendOperation as O;
     let pf = PixelFormat::BGR10XR;
     let dual = crate::pipeline::testing::profile("lavapipe").expect("profile");
-    let single = crate::pipeline::testing::profile_without("lavapipe", &[VkFeature::DualSrcBlend])
-        .expect("profile");
+    let single = crate::pipeline::testing::profile_without(
+        "lavapipe",
+        &[crate::device::VkFeature::DualSrcBlend],
+    )
+    .expect("profile");
     assert!(dual.fields().fragment.dual_src_blend);
     assert!(!single.fields().fragment.dual_src_blend);
     let mut candidates = 0;
@@ -269,9 +342,38 @@ fn bgr10_xr_blends_of_the_source_color_are_dual_source_or_the_functions() {
                 let want = matches!(op, O::Add | O::Subtract)
                     && matches!(dst, F::SourceColor | F::OneMinusSourceColor)
                     && folds(pf, src);
+                let color = |f| matches!(f, F::DestinationColor | F::OneMinusDestinationColor);
+                let available = |f| folds(pf, f) || color(f);
+                let needs_function = op == O::ReverseSubtract
+                    || color(src)
+                    || color(dst)
+                    || dst == F::SourceAlphaSaturated;
+                let regular = if needs_function
+                    && !matches!(op, O::Min | O::Max)
+                    && available(src)
+                    && available(dst)
+                {
+                    let read = color(src)
+                        || !matches!(
+                            dst,
+                            F::Zero | F::OneMinusDestinationAlpha | F::SourceAlphaSaturated
+                        );
+                    Some(if read {
+                        ShaderBlend::Fetch
+                    } else {
+                        ShaderBlend::Source
+                    })
+                } else {
+                    None
+                };
+                assert_eq!(shader_blend(pf, &b, true), regular, "{what}");
                 assert_eq!(
-                    shader_blend(pf, &b),
-                    want.then_some(ShaderBlend::Fetch),
+                    shader_blend(pf, &b, false),
+                    if want {
+                        Some(ShaderBlend::Fetch)
+                    } else {
+                        regular
+                    },
                     "{what}"
                 );
                 let mut c = ColorAttachmentDescriptor::new(pf);
@@ -280,6 +382,11 @@ fn bgr10_xr_blends_of_the_source_color_are_dual_source_or_the_functions() {
                 c.destination_rgb_blend_factor = dst;
                 c.rgb_blend_operation = op;
                 let (on_dual, on_single) = (extended_blend(&c, &dual), extended_blend(&c, &single));
+                if regular.is_some() {
+                    assert!(matches!(on_dual, Ok(None)), "{what}: a Vulkan blend");
+                    assert!(matches!(on_single, Ok(None)), "{what}: a Vulkan blend");
+                    continue;
+                }
                 if !want {
                     assert_eq!(on_dual.is_ok(), on_single.is_ok(), "{what}");
                     assert_eq!(

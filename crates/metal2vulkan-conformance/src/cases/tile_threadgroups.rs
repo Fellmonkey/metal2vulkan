@@ -33,18 +33,13 @@
 //! Every state states its limit ([`TilePipelineSpec::max_total_threads_per_threadgroup`] says why
 //! a state of none would answer the compiler's history on a re-record).
 
-use crate::allowance::{Allowance, Justification, Loosening};
 use crate::case::{
     Abort, Case, Failure, Handle, Input, MetalSource, Side, TextureRole, TextureSpec,
     TilePipelineSpec, TileStep, METAL_TILE_THREADS,
 };
-use crate::degradation::Degradation;
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
-use crate::replay::NOTICES_SITE;
-use crate::transcript::{
-    Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
-};
+use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::PixelFormat;
 
 /// The tile's side, and the threadgroup's, as the probe drew them.
@@ -85,39 +80,6 @@ const EVEN_SHAPES: &[&[[u32; 2]]] = &[
     &[[2, 18]],
     &[[14, 4]],
 ];
-
-/// The degrade notices a tile render pass may announce, each of which a case of this family
-/// loosens its notices site by. Metal announces none, so a notice our side announced is the one
-/// field of these cases that may differ at all — every record and every cell compares exactly.
-///
-/// It is a list and not a device query, because a case never branches on the device: a case asks by
-/// running and reads what came back. The list holds exactly the kinds measured on the two venues of
-/// this round, MoltenVK 1.4.2 on this M3 Max and lavapipe in the local container. A third venue
-/// that announces a kind not here fails the case until its kind is added, which is the model
-/// working: an announced difference nobody named is not an announced difference. The device's own
-/// answers, such as the NaN encoding it copies the blur's `RGBA16Float` attachment with
-/// (`device-nan-encoding`), are the suite's to declare ([`crate::replay::NATIVE_NOTES`]).
-pub const TILE_PASS_NOTICES: &[Degradation] = &[
-    // A device may split a fragment quad at a clipped edge where Metal keeps it whole. Announced on
-    // every device. Nothing of these cases reads a quad's grouping -- the tile order is the answer,
-    // and it compares exactly -- so the kind is declared and no value is loosened.
-    Degradation::QuadsSplitByClipping,
-];
-
-/// The allowances a case of this family keeps: one over its notices site per kind of
-/// [`TILE_PASS_NOTICES`], and nothing anywhere else.
-pub fn tile_notice_allowances() -> Vec<Allowance> {
-    TILE_PASS_NOTICES
-        .iter()
-        .map(|kind| {
-            Allowance::new(
-                format!("case/{NOTICES_SITE}/*"),
-                Loosening::Unchecked,
-                Justification::notice(*kind),
-            )
-        })
-        .collect()
-}
 
 /// The blur's source extent, its origin in it, and its color scale.
 const SOURCE: [u32; 2] = [160, 160];
@@ -310,24 +272,14 @@ fn record_layout(bytes: usize) -> ByteLayout {
 /// packed, so a diff names the row and the element inside it.
 fn attachment_layout(size: [u32; 2], element: Element, channels: u32) -> ByteLayout {
     let row_pitch = size[0] * channels * element.size();
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [size[0], size[1], 1],
-        },
+    ByteLayout::image(
+        Aspect::Color,
+        [size[0], size[1]],
         element,
-        row_offset: 0,
-        row_elements: size[0] * channels,
+        size[0] * channels,
         row_pitch,
-        rows: size[1],
-        image_pitch: row_pitch * size[1],
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+        Gaps::Compared,
+    )
 }
 
 impl TileThreadgroups {
@@ -673,36 +625,14 @@ impl Case for TileThreadgroups {
         MetalSource::Run
     }
 
-    fn allowances(&self) -> Vec<Allowance> {
-        tile_notice_allowances()
-    }
-
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.fixture();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{}{extension}", fixture.name),
-                    entry: fixture.entry.to_owned(),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&[fixture.entry])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = self.fixture();
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
-        ];
+        let mut inputs = fixture.inputs()?;
         for (name, spec) in self.specs() {
             inputs.push(Input::bytes(format!("tile-pipeline:{name}"), &spec.words()));
         }
@@ -750,11 +680,7 @@ impl Case for TileThreadgroups {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = self.fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = crate::case::made(sites, "library", side.library(&loaded.source()))?;
+        let library = self.fixture().library(side, sites, "library")?;
         let mut first = None;
         for (name, spec) in self.specs() {
             let state = crate::case::made(sites, &name, side.tile_pipeline(library, &spec))?;
@@ -802,7 +728,7 @@ mod tests {
     //! either Apple moved or the model was never Metal's, and the test says which thread.
 
     use super::*;
-    use crate::recording::Recording;
+    use crate::recording::only_outcome;
     use crate::transcript::{Node, Transcript};
 
     /// `position`: Metal's place of lane `lane` of simdgroup `simdgroup` in a 32x32 tile
@@ -846,19 +772,6 @@ mod tests {
     /// The place (`x`, `y`) packs into a record word as.
     fn packed((x, y): (u32, u32)) -> u32 {
         x | (y << 8)
-    }
-
-    /// The one outcome of `name`'s recorded Metal answer. A case of this family is settled, so its
-    /// runs folded into one.
-    fn only_outcome(name: &str) -> Transcript {
-        let recording: Recording = crate::recording::read(name)
-            .unwrap_or_else(|why| panic!("{name}: no recording ({why})"));
-        let answer = recording
-            .answers
-            .first()
-            .unwrap_or_else(|| panic!("{name}: no answer"));
-        assert_eq!(answer.outcomes.len(), 1, "{name}: more than one outcome");
-        answer.outcomes[0].transcript.clone()
     }
 
     /// The node at `path` (names under the root, `/`-separated) of `transcript`.
@@ -1040,7 +953,7 @@ mod tests {
     /// differ from Metal is a notice our side announced. A case that ever loosened a record or a
     /// cell would fail here.
     #[test]
-    fn every_case_loosens_its_notices_alone() {
+    fn every_case_compares_exactly() {
         for case in all() {
             let inputs = case.inputs().unwrap();
             assert!(
@@ -1052,27 +965,7 @@ mod tests {
             );
             assert_eq!(case.metal_source(), MetalSource::Run);
             case.shaders().unwrap();
-            let allowances = case.allowances();
-            // Every case declares the family's own list. Nothing else is named and nothing is
-            // loosened, so a value tolerance added later fails here.
-            assert_eq!(allowances.len(), TILE_PASS_NOTICES.len(), "{}", case.name());
-            for allowance in &allowances {
-                assert_eq!(
-                    allowance.path,
-                    format!("case/{NOTICES_SITE}/*"),
-                    "{}: an allowance outside the notices site",
-                    case.name()
-                );
-                assert_eq!(allowance.loosening, Loosening::Unchecked, "{allowance:?}");
-                match &allowance.justified_by {
-                    Justification::Degradation(code) => assert!(
-                        TILE_PASS_NOTICES.iter().any(|kind| kind.code() == code),
-                        "{}: {code} is not a tile-pass notice",
-                        case.name()
-                    ),
-                    other => panic!("{}: an unexpected tolerance: {other:?}", case.name()),
-                }
-            }
+            assert!(case.allowances().is_empty(), "{}", case.name());
         }
     }
 }

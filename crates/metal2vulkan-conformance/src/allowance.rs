@@ -7,7 +7,7 @@
 //! into "we match except where we don't": the degrade catalogue and the accepted-difference list
 //! are checked by execution, not by discipline.
 
-use crate::degradation::Degradation;
+use crate::degradation::{self, Degradation};
 use crate::recording::Validated;
 use crate::transcript::{FloatWidth, Value};
 use serde::{Deserialize, Serialize};
@@ -23,9 +23,18 @@ const ACCEPTED_HEADING: &str = "## 10. Accepted differences";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Justification {
-    /// A degrade notice, by its code (`Degradation::code`). The code must be a kind's, and the
+    /// A degrade notice, by its code (`PrecisionNote::code`). The code must be a kind's, and the
     /// run must have announced it.
     Degradation(String),
+    /// Any of several degrade notices, by their codes: a bound the specifications state for an
+    /// operation ([`crate::float_columns`]), which a device's own arithmetic may use up under
+    /// whichever of its notes records that operation there. Each code must be a kind's, and the run
+    /// must have announced one of them.
+    ///
+    /// The bound is read off the specifications and not off a run, so it is no claim a run checks by
+    /// needing it: one that no element needed is not counted among the allowances that never fired
+    /// ([`crate::compare::Unfired`]).
+    AnyDegradation(Vec<String>),
     /// An entry of `docs/API.md`'s accepted differences, by the slug of its bold lead-in
     /// ([`accepted_slug`]). The entry must be in the document.
     AcceptedDifference(String),
@@ -71,6 +80,14 @@ impl Justification {
         Self::Degradation(kind.code().to_owned())
     }
 
+    /// The justification that holds where the run announced any of `kinds`.
+    pub fn any_notice(kinds: &[Degradation]) -> Self {
+        let mut codes: Vec<String> = kinds.iter().map(|kind| kind.code().to_owned()).collect();
+        codes.sort();
+        codes.dedup();
+        Self::AnyDegradation(codes)
+    }
+
     /// An accepted difference's justification, by its entry's slug.
     pub fn accepted(slug: impl Into<String>) -> Self {
         Self::AcceptedDifference(slug.into())
@@ -91,6 +108,9 @@ impl Justification {
     pub fn describe(&self) -> String {
         match self {
             Justification::Degradation(code) => format!("the degrade notice {code}"),
+            Justification::AnyDegradation(codes) => {
+                format!("one of the degrade notices {}", codes.join(", "))
+            }
             Justification::AcceptedDifference(slug) => {
                 format!("the accepted difference {slug} (docs/API.md section 10)")
             }
@@ -110,7 +130,7 @@ impl Justification {
     /// presents the compression a venue's own answer needs it not to.
     pub fn unjustified(&self, offered: &Offered<'_>) -> Option<Unjustified> {
         let notice = |code: &String| {
-            if !Degradation::ALL.iter().any(|kind| kind.code() == code) {
+            if !degradation::ALL.iter().any(|kind| kind.code() == code) {
                 return Some(Unjustified::NoSuchDegradation(code.clone()));
             }
             if !offered.announced.iter().any(|notice| notice == code) {
@@ -120,6 +140,16 @@ impl Justification {
         };
         match self {
             Justification::Degradation(code) => notice(code),
+            Justification::AnyDegradation(codes) => {
+                for code in codes {
+                    match notice(code) {
+                        None => return None,
+                        Some(why @ Unjustified::NoSuchDegradation(_)) => return Some(why),
+                        Some(_) => {}
+                    }
+                }
+                Some(Unjustified::NoticeNotAnnounced(codes.join(" or ")))
+            }
             Justification::AcceptedDifference(slug) => {
                 (!accepted_differences().iter().any(|entry| entry == slug))
                     .then(|| Unjustified::NoSuchAcceptedDifference(slug.clone()))
@@ -270,8 +300,25 @@ pub enum Loosening {
     Ulps(u32),
     /// Numbers may differ by this much in absolute value.
     Absolute(f64),
+    /// Numbers from 0 to 1 whose sRGB codes, on the scale of 255 and unrounded, may differ by this
+    /// much: the measure MSL's section 8.7.7 states the precision of a decode in.
+    SrgbCodes(f64),
+    /// Two NaNs, whatever the sign and the payload of either: Metal defines neither.
+    Nan,
+    /// A zero in the place of a number no larger than this, or such a number in the place of a zero:
+    /// a denormal one side keeps and the other flushes, where the bound is the format's smallest
+    /// normal number.
+    Flushed(f64),
+    /// A zero of either sign.
+    EitherZero,
+    /// An infinity in the place of a number of its sign that no `half` holds, 65520 or more in
+    /// magnitude, or the number in the infinity's: a `half` one side rounds to its format and the
+    /// other computes with as a `float`.
+    PastHalf,
     /// The value may be any of these.
     AnyOf(Vec<Value>),
+    /// The value may be any number from the first to the second, both among them.
+    Between(f64, f64),
     /// An integer zero exactly where the recorded one is: any nonzero value stands for any other.
     /// For a value whose contract states only whether it is zero, such as a `Boolean` visibility
     /// result, where Metal's M3 Max writes 1.
@@ -290,6 +337,16 @@ pub struct Allowance {
     pub path: String,
     pub loosening: Loosening,
     pub justified_by: Justification,
+}
+
+impl Loosening {
+    /// What the report prints for it: a list of values by its length.
+    pub fn describe(&self) -> String {
+        match self {
+            Loosening::AnyOf(values) => format!("AnyOf({} values)", values.len()),
+            how => format!("{how:?}"),
+        }
+    }
 }
 
 impl Allowance {
@@ -320,6 +377,21 @@ impl Allowance {
         match &self.loosening {
             Loosening::Unchecked => true,
             Loosening::AnyOf(values) => values.contains(actual),
+            Loosening::Between(low, high) => {
+                number(actual).is_some_and(|value| (*low..=*high).contains(&value))
+            }
+            Loosening::Nan => pair(expected, actual).is_some_and(|(a, b)| a.is_nan() && b.is_nan()),
+            Loosening::Flushed(smallest) => pair(expected, actual).is_some_and(|(a, b)| {
+                (a == 0.0) != (b == 0.0) && a.abs() <= *smallest && b.abs() <= *smallest
+            }),
+            Loosening::EitherZero => {
+                pair(expected, actual).is_some_and(|(a, b)| a == 0.0 && b == 0.0)
+            }
+            Loosening::PastHalf => pair(expected, actual).is_some_and(|(a, b)| {
+                a.is_infinite() != b.is_infinite()
+                    && a.signum() == b.signum()
+                    && a.abs().min(b.abs()) >= 65520.0
+            }),
             Loosening::Nonzero => {
                 let zero = |value: &Value| match *value {
                     Value::Uint(word) => Some(word == 0),
@@ -328,15 +400,49 @@ impl Allowance {
                 };
                 matches!((zero(expected), zero(actual)), (Some(a), Some(b)) if a == b)
             }
-            Loosening::Ulps(ulps) => within_ulps(expected, actual, *ulps),
-            Loosening::Absolute(bound) => within_absolute(expected, actual, *bound),
+            Loosening::SrgbCodes(codes) => {
+                srgb_codes_apart(expected, actual).is_some_and(|apart| apart <= *codes)
+            }
+            Loosening::Ulps(ulps) => {
+                ulps_apart(expected, actual).is_some_and(|apart| apart <= u128::from(*ulps))
+            }
+            Loosening::Absolute(bound) => {
+                difference(expected, actual).is_some_and(|apart| apart <= *bound)
+            }
+        }
+    }
+
+    /// How far `actual` is from `expected` in the measure the allowance states its bound in, where
+    /// it states one: units in the last place, sRGB codes, or the numbers' difference. Beside the
+    /// bound it says how much of the allowance a run used.
+    pub fn apart(&self, expected: &Value, actual: &Value) -> Option<f64> {
+        match &self.loosening {
+            Loosening::Ulps(_) => ulps_apart(expected, actual).map(|apart| apart as f64),
+            Loosening::SrgbCodes(_) => srgb_codes_apart(expected, actual),
+            _ => difference(expected, actual),
         }
     }
 }
 
-/// Whether two floats of one width are within `ulps` of each other, counting across zero: a NaN is
-/// within only of a NaN, and an infinity only of itself.
-fn within_ulps(expected: &Value, actual: &Value, ulps: u32) -> bool {
+/// The sRGB code of a linear value from 0 to 1, before it is rounded to a whole one (MSL 8.7.7).
+fn srgb_code(linear: f64) -> f64 {
+    let encoded = match linear < 0.0031308 {
+        true => 12.92 * linear,
+        false => 1.055 * linear.powf(1.0 / 2.4) - 0.055,
+    };
+    encoded * 255.0
+}
+
+/// The sRGB codes between two linear values, where both are from 0 to 1.
+fn srgb_codes_apart(expected: &Value, actual: &Value) -> Option<f64> {
+    let (a, b) = pair(expected, actual)?;
+    let unit = 0.0..=1.0;
+    (unit.contains(&a) && unit.contains(&b)).then(|| (srgb_code(a) - srgb_code(b)).abs())
+}
+
+/// The units in the last place between two floats of one width, counting across zero: none where
+/// either is a NaN or an infinity, but 0 where both are the same bits.
+fn ulps_apart(expected: &Value, actual: &Value) -> Option<u128> {
     let (
         Value::Float { bits: a, width },
         Value::Float {
@@ -345,10 +451,10 @@ fn within_ulps(expected: &Value, actual: &Value, ulps: u32) -> bool {
         },
     ) = (expected, actual)
     else {
-        return false;
+        return None;
     };
     if width != other {
-        return false;
+        return None;
     }
     let (mantissa, exponent) = match width {
         FloatWidth::Half => (10, 5),
@@ -359,7 +465,7 @@ fn within_ulps(expected: &Value, actual: &Value, ulps: u32) -> bool {
     let magnitude = sign - 1;
     let finite = |bits: u64| (bits & magnitude) >> mantissa != (1u64 << exponent) - 1;
     if !finite(*a) || !finite(*b) {
-        return a == b;
+        return (a == b).then_some(0);
     }
     // Map each float onto a monotone ordering so the count crosses zero once.
     let ordered = |bits: u64| -> i128 {
@@ -370,41 +476,31 @@ fn within_ulps(expected: &Value, actual: &Value, ulps: u32) -> bool {
             -value
         }
     };
-    (ordered(*a) - ordered(*b)).unsigned_abs() <= u128::from(ulps)
+    Some((ordered(*a) - ordered(*b)).unsigned_abs())
+}
+
+/// The number a value is, where it is one.
+pub(crate) fn number(value: &Value) -> Option<f64> {
+    match *value {
+        Value::Uint(word) => Some(word as f64),
+        Value::Int(word) => Some(word as f64),
+        Value::Float { bits, width } => Some(match width {
+            FloatWidth::Half => half_to_f64(bits as u16),
+            FloatWidth::Single => f32::from_bits(bits as u32) as f64,
+            FloatWidth::Double => f64::from_bits(bits),
+        }),
+        _ => None,
+    }
 }
 
 /// How far apart two numbers of one kind are, where both are numbers.
 pub fn difference(expected: &Value, actual: &Value) -> Option<f64> {
-    let number = |value: &Value| match *value {
-        Value::Uint(word) => Some(word as f64),
-        Value::Int(word) => Some(word as f64),
-        Value::Float { bits, width } => Some(match width {
-            FloatWidth::Half => half_to_f64(bits as u16),
-            FloatWidth::Single => f32::from_bits(bits as u32) as f64,
-            FloatWidth::Double => f64::from_bits(bits),
-        }),
-        _ => None,
-    };
-    let (a, b) = (number(expected)?, number(actual)?);
-    Some((a - b).abs())
+    pair(expected, actual).map(|(a, b)| (a - b).abs())
 }
 
-/// Whether two numbers of one kind are within `bound` of each other.
-fn within_absolute(expected: &Value, actual: &Value, bound: f64) -> bool {
-    let number = |value: &Value| match *value {
-        Value::Uint(word) => Some(word as f64),
-        Value::Int(word) => Some(word as f64),
-        Value::Float { bits, width } => Some(match width {
-            FloatWidth::Half => half_to_f64(bits as u16),
-            FloatWidth::Single => f32::from_bits(bits as u32) as f64,
-            FloatWidth::Double => f64::from_bits(bits),
-        }),
-        _ => None,
-    };
-    match (number(expected), number(actual)) {
-        (Some(a), Some(b)) => (a - b).abs() <= bound,
-        _ => false,
-    }
+/// Two values as numbers, where both are numbers.
+fn pair(expected: &Value, actual: &Value) -> Option<(f64, f64)> {
+    number(expected).zip(number(actual))
 }
 
 /// A half's value, as a double.

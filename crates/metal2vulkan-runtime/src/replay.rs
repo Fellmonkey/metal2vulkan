@@ -25,12 +25,12 @@ use crate::memory::BlockCaptureInfo;
 /// `crate::import::sparse_flags`), and the rule that chooses each class's memory type
 /// (`crate::floor::choose`). And it covers the bytes the runtime itself writes into a block the
 /// consumer named, which come back with the block's: an indirect command buffer's records
-/// (`metal2vulkan::pipeline::IndirectDrawLayout`, with [`crate::pipeline::address_word`] and the
+/// (`metal2vulkan::pipeline::IndirectDrawLayout` and `IndirectDispatchLayout`, with [`crate::pipeline::address_word`] and the
 /// zeros they name, [`crate::indirect::ZEROS`]) and a visible function table's words
 /// (`metal2vulkan::bind::function_table_header`). Bump it with any of them, and with nothing else:
 /// a test pins them beside it (`crate::tests::capture_replay`). No other version of the runtime's
 /// is in the identity.
-pub(crate) const CAPTURE_VERSION: u32 = 1;
+pub(crate) const CAPTURE_VERSION: u32 = 3;
 
 /// The flags of the pool's `VkBuffer`s on a device with capture and replay.
 pub(crate) const POOL_BUFFER: vk::BufferCreateFlags =
@@ -48,20 +48,10 @@ const PARTS: [(ReplayDiffers, usize); 3] = [
     (ReplayDiffers::Driver, 20),
 ];
 
-/// The identity of `core`'s captures: their version, its physical device and driver ([`PARTS`]).
-pub(crate) fn identity(core: &Core) -> Vec<u8> {
-    let instance = core.instance.raw().1;
-    let [device, driver] = crate::stage::uuids(instance, core.physical);
-    // SAFETY: the instance listed the device.
-    let of = unsafe { instance.get_physical_device_properties(core.physical) };
-    of_parts(device, driver, &of)
-}
-
 /// The identity of this version's captures, of the device and the driver of the UUIDs `device` and
-/// `driver` and the properties `of`. A driver may name a device by its place on the bus alone in
-/// its
-/// `deviceUUID`, and itself by a constant in its `driverUUID`, so the device's IDs and the driver's
-/// version stand beside them.
+/// `driver` and the properties `of` ([`PARTS`]). A driver may name a device by its place on the bus
+/// alone in its `deviceUUID`, and itself by a constant in its `driverUUID`, so the device's IDs and
+/// the driver's version stand beside them.
 pub(crate) fn of_parts(
     device: [u8; 16],
     driver: [u8; 16],
@@ -108,7 +98,7 @@ pub(crate) fn check(
     identity: &[u8],
 ) -> Result<(), Error> {
     enabled(core)?;
-    if let Some(differs) = differs(&self::identity(core), identity) {
+    if let Some(differs) = differs(&core.replay_identity, identity) {
         return Err(Error::Refused(Refusal::ReplayIdentity { differs }));
     }
     if capture.imported != imports {

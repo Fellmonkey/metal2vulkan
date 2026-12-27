@@ -21,13 +21,16 @@
 
 use crate::pipeline::address_word;
 use crate::ring::SPARE;
-use crate::tests::command::on_device::each_device;
+use crate::tests::capture_replay::on_device::{capture_of, child, numbers_of};
+use crate::tests::command::on_device::ran;
+use crate::tests::command::on_device::stocked;
 use crate::tests::devices_of_the_cfgs_kind;
-use crate::tests::draw::on_device::{library, pass, read, run, target, Buffers};
+use crate::tests::draw::on_device::{library, pass, read, target, Buffers};
 use crate::tests::indirect::on_device::{
-    descriptor, direct, drawn, encode, first, flagged, kernel, marks, ok, want, words, Scene, N,
+    descriptor, direct, drawn, each_form, encode, encode_on_cpu, first, flagged, kernel, marks, ok,
+    want, words, Scene, N,
 };
-use crate::tests::labels::Label;
+use crate::tests::skips::skipped;
 use crate::{
     BlockCaptureInfo, BlockId, Buffer, ComputePipelineState, CullMode, Device, DeviceOptions,
     Error, Gap, IndexBuffer, IndexType, IndirectCommandBuffer, IndirectCommandBufferDescriptor,
@@ -63,7 +66,7 @@ fn copy(name: &str, device: &Device, from: &Buffer, to: &Buffer) {
         e.copy_from_buffer_to_buffer(from, 0, to, 0, from.length()),
     );
     e.end_encoding();
-    run(name, &command_buffer);
+    ran(name, &command_buffer);
 }
 
 /// `bytes` copied into `to`.
@@ -88,7 +91,7 @@ fn dirtied(name: &str, device: &Device, capture: Option<(&BlockCaptureInfo, &[u8
     let mut e = ok(name, command_buffer.blit_command_encoder());
     ok(name, e.fill_buffer(&ones, 0..len, 0xff));
     e.end_encoding();
-    run(name, &command_buffer);
+    ran(name, &command_buffer);
 }
 
 /// The texels an execution of all of `commands` draws in a command buffer that first copies
@@ -118,7 +121,7 @@ fn put_back(
     e.set_cull_mode(CullMode::None);
     ok(name, e.execute_commands_in_buffer(commands, 0..N));
     e.end_encoding();
-    run(name, &command_buffer);
+    ran(name, &command_buffer);
     read(&color, 16)
 }
 
@@ -186,13 +189,11 @@ fn executed(
 
 #[test]
 fn every_device_draws_commands_placed_in_a_block_as_their_draws_direct() {
-    let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
-        return;
-    };
-    each_device(Label::IcbPlaced, |name, _, device| {
+    let indexed = library(&engine_dir().join("icb_merged_indexed.ll"));
+    each_form(|name, _, device| {
         let d = descriptor(3, 1);
         if device.core().indirect.is_none() {
-            println!("{name}: no VK_EXT_device_generated_commands");
+            skipped(name, "no form of indirect command buffers");
             return;
         }
         let SizeAndAlign { size, align } =
@@ -272,6 +273,7 @@ fn every_device_draws_commands_placed_in_a_block_as_their_draws_direct() {
         let exact = ok(name, device.take_block(MemoryClass::Private, fit.1));
         let of = |count| device.new_indirect_command_buffer_in(&d, count, exact.id, 0);
         assert_eq!(ok(name, of(fit.0)).size(), fit.0, "{name}");
+        assert_eq!(ok(name, of(0)).size(), 0, "{name}: of no command");
 
         refusals(name, &device, &d, (block.id, block.len), size);
         println!(
@@ -281,14 +283,141 @@ fn every_device_draws_commands_placed_in_a_block_as_their_draws_direct() {
     });
 }
 
+/// What the CPU set of an indirect command buffer the program dropped is written over nothing placed
+/// at its bytes since. With commands set and no commit after, the buffer goes, and another is made
+/// 256 bytes past its start, before it or at it, whose records are those of one made in a block
+/// nothing else used; or a plain buffer that starts zeroed, which reads zeros.
+#[test]
+fn every_device_writes_no_dropped_command_over_a_buffer_placed_across_it() {
+    each_form(|name, _, device| {
+        if device.core().indirect.is_none() {
+            skipped(name, "no form of indirect command buffers");
+            return;
+        }
+        let d = descriptor(3, 1);
+        let size = ok(name, device.indirect_command_buffer_size_and_align(&d, N)).size;
+        /// What is placed after the drop.
+        enum Over {
+            Commands,
+            Zeros,
+        }
+        let records = |dropped: Option<u64>, at: u64, over: Over| {
+            let block = ok(name, device.take_block(MemoryClass::Private, 65536));
+            let place = |at| {
+                ok(
+                    name,
+                    device.new_indirect_command_buffer_in(&d, N, block.id, at),
+                )
+            };
+            if let Some(dropped) = dropped {
+                let earlier = place(dropped);
+                for i in 0..N {
+                    let command = ok(name, earlier.indirect_render_command(i));
+                    ok(
+                        name,
+                        command.draw_primitives(PrimitiveType::Triangle, 1, 2, 3, 4),
+                    );
+                }
+            }
+            let (_placed, zero_from) = match over {
+                Over::Commands => (Some(place(at)), None),
+                Over::Zeros => (None, Some(0)),
+            };
+            let over = ok(name, device.new_buffer(block.id, at, size, zero_from));
+            copied_out(name, &device, &over)
+        };
+        let fresh = records(None, 256, Over::Commands);
+        for (dropped, at) in [(0, 256), (256, 0), (256, 256)] {
+            assert!(
+                records(Some(dropped), at, Over::Commands) == fresh,
+                "{name}: a buffer at {at} holds what was set of one dropped at {dropped}"
+            );
+            assert!(
+                (records(Some(dropped), at, Over::Zeros).iter()).all(|&byte| byte == 0),
+                "{name}: zeros at {at} hold what was set of a buffer dropped at {dropped}"
+            );
+        }
+        println!("{name}: what was set of a dropped buffer is written over nothing placed there");
+    });
+}
+
+/// What the CPU set of a placed indirect command buffer is written for the command buffers that use
+/// it and have not committed, though the program dropped its last handle since: one executes its
+/// commands, and one copies them to another buffer and executes those. A commit of neither comes
+/// between the drop and theirs.
+#[test]
+fn every_device_draws_the_commands_of_a_buffer_dropped_before_the_commit() {
+    let indexed = library(&engine_dir().join("icb_merged_indexed.ll"));
+    each_form(|name, _, device| {
+        let d = descriptor(3, 1);
+        if device.core().indirect.is_none() {
+            skipped(name, "no form of indirect command buffers");
+            return;
+        }
+        let state = states(name, &device, &indexed).1;
+        let block = ok(name, device.take_block(MemoryClass::Private, 65536));
+        let place = |at| {
+            ok(
+                name,
+                device.new_indirect_command_buffer_in(&d, N, block.id, at),
+            )
+        };
+        let (dropped, kept) = (place(0), place(32768));
+        let mut buffers = Buffers::new(&device);
+        let s = Scene::new(&device, &mut buffers, &dropped);
+        let queue = ok(name, device.new_command_queue(4));
+        let nothing = || ran(name, &ok(name, queue.command_buffer()));
+        // What making the buffers and the scene uploads goes first.
+        nothing();
+        let drawing = |commands: &IndirectCommandBuffer, copied: Option<&IndirectCommandBuffer>| {
+            let command_buffer = ok(name, queue.command_buffer());
+            if let Some(source) = copied {
+                let mut e = ok(name, command_buffer.blit_command_encoder());
+                let copy = e.copy_indirect_command_buffer(source, 0..N, commands, 0);
+                ok(name, copy);
+                e.end_encoding();
+            }
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Uint,
+                TextureUsage::RENDER_TARGET,
+            );
+            let mut e = ok(
+                name,
+                command_buffer.render_command_encoder(&pass(&color, None)),
+            );
+            ok(name, e.set_render_pipeline_state(&state));
+            e.set_cull_mode(CullMode::None);
+            ok(name, e.execute_commands_in_buffer(commands, 0..N));
+            e.end_encoding();
+            (command_buffer, color)
+        };
+        let executes = drawing(&dropped, None);
+        let copies = drawing(&kept, Some(&dropped));
+        for i in 0..N - 1 {
+            encode_on_cpu(name, &dropped, &s, i, true);
+        }
+        drop(dropped);
+        nothing();
+        let direct = drawn(name, &device, &state, |e| {
+            for i in 0..N - 1 {
+                direct(name, e, (&s, &s.xy, 0), i, 4 * i as i32);
+            }
+        });
+        for (what, (command_buffer, color)) in [("executed", executes), ("copied", copies)] {
+            ran(name, &command_buffer);
+            assert!(read(&color, 16) == direct, "{name}: {what}");
+        }
+        println!("{name}: a dropped buffer's commands draw what was set of them");
+    });
+}
+
 #[test]
 fn every_device_reads_zeros_through_a_nil_buffer_in_the_first_commit_after_them() {
-    let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
-        return;
-    };
-    each_device(Label::IcbZeros, |name, _, device| {
+    let indexed = library(&engine_dir().join("icb_merged_indexed.ll"));
+    each_form(|name, _, device| {
         if device.core().indirect.is_none() {
-            println!("{name}: no VK_EXT_device_generated_commands");
+            skipped(name, "no form of indirect command buffers");
             return;
         }
         // The pool's first free range, where the zeros and the records go, holds ones.
@@ -381,18 +510,16 @@ fn refusals(
         ),
         "{name}: a block given back"
     );
-    let mut dispatches = *d;
-    dispatches.command_types = IndirectCommandType::CONCURRENT_DISPATCH;
-    for (d, count) in [(d, 0), (&dispatches, N)] {
-        let made = device.new_indirect_command_buffer_in(d, count, block, 0);
-        let sized = device.indirect_command_buffer_size_and_align(d, count);
-        match (made.err(), sized.err()) {
-            (
-                Some(Error::Unsupported(Gap::IndirectCommandBuffers { kind: made })),
-                Some(Error::Unsupported(Gap::IndirectCommandBuffers { kind: sized })),
-            ) if made == sized => {}
-            other => panic!("{name}: {count} commands: {other:?}"),
-        }
+    let mut meshes = *d;
+    meshes.command_types = IndirectCommandType::DRAW_MESH_THREADS;
+    let made = device.new_indirect_command_buffer_in(&meshes, N, block, 0);
+    let sized = device.indirect_command_buffer_size_and_align(&meshes, N);
+    match (made.err(), sized.err()) {
+        (
+            Some(Error::Unsupported(Gap::IndirectCommandBuffers { kind: made })),
+            Some(Error::Unsupported(Gap::IndirectCommandBuffers { kind: sized })),
+        ) if made == sized => {}
+        other => panic!("{name}: commands of mesh draws: {other:?}"),
     }
 }
 
@@ -412,7 +539,7 @@ fn encoded(name: &str, physical: &PhysicalDevice, indexed: &Library) -> Option<K
     let device = ok(name, Device::new(physical, DeviceOptions::default()));
     let d = descriptor(3, 1);
     if device.core().indirect.is_none() {
-        println!("icb_replay: {name}: no VK_EXT_device_generated_commands");
+        skipped(name, "no form of indirect command buffers");
         return None;
     }
     if !device.buffer_device_address_capture_replay() {
@@ -423,16 +550,25 @@ fn encoded(name: &str, physical: &PhysicalDevice, indexed: &Library) -> Option<K
             ),
             "{name}: zeros without capture and replay"
         );
-        println!("icb_replay: {name}: no capture and replay, nothing taken again");
+        skipped(name, "no capture and replay");
         return None;
     }
-    let blocks = device.counters().gauges().blocks;
-    assert_eq!(
-        ok(name, device.indirect_command_zeros()),
-        None,
-        "{name}: zeros before the first buffer"
-    );
-    assert_eq!(device.counters().gauges().blocks, blocks, "{name}");
+    {
+        // The block-maker thread still makes the new device's internals and each class's unit
+        // ahead of need, which the gauge must not count here.
+        let _stocked = stocked(device.core());
+        let blocks = device.counters().gauges().blocks;
+        assert_eq!(
+            ok(name, device.indirect_command_zeros()),
+            None,
+            "{name}: zeros before the first buffer"
+        );
+        assert_eq!(
+            device.counters().gauges().blocks,
+            blocks,
+            "{name}: the question allocates nothing"
+        );
+    }
     let size = ok(name, device.indirect_command_buffer_size_and_align(&d, N)).size;
     let block = ok(name, device.take_block(MemoryClass::Private, 131_072));
     let placed = ok(
@@ -569,9 +705,7 @@ fn drawn_again(
 
 #[test]
 fn every_device_with_capture_replay_draws_kept_commands_on_the_next_device() {
-    let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
-        return;
-    };
+    let indexed = library(&engine_dir().join("icb_merged_indexed.ll"));
     let instance = crate::tests::validation::instance(&[]);
     let devices = devices_of_the_cfgs_kind(&instance);
     assert!(!devices.is_empty(), "no device of this cfg's kind");
@@ -598,24 +732,12 @@ fn replay_child() {
     let Ok(text) = std::env::var(REPLAY_CHILD) else {
         return;
     };
-    let indexed = library(&engine_dir().join("icb_merged_indexed.ll")).expect("the fixture");
+    let indexed = library(&engine_dir().join("icb_merged_indexed.ll"));
     let mut words = (text.split(',')).map(|word| word.parse::<u64>().expect("a number"));
     let mut next = || words.next().expect("a word");
     let place = next() as usize;
     let identity = (0..next()).map(|_| next() as u8).collect();
-    let captures = std::array::from_fn(|_| BlockCaptureInfo {
-        class: match next() {
-            1 => MemoryClass::Shared,
-            _ => MemoryClass::Private,
-        },
-        alloc_len: next(),
-        offset: next(),
-        len: next(),
-        gpu_address: next(),
-        opaque_buffer_address: next(),
-        opaque_memory_address: next(),
-        imported: false,
-    });
+    let captures = std::array::from_fn(|_| capture_of(&mut next));
     let records = (0..next()).map(|_| next() as u8).collect();
     let kept = Kept {
         identity,
@@ -631,13 +753,10 @@ fn replay_child() {
 /// All a consumer carries over is the captures' numbers, the identity and the records' bytes.
 #[test]
 fn every_device_with_capture_replay_draws_kept_commands_in_a_new_process() {
-    let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
-        return;
-    };
+    let indexed = library(&engine_dir().join("icb_merged_indexed.ll"));
     let instance = crate::tests::validation::instance(&[]);
     let devices = devices_of_the_cfgs_kind(&instance);
     assert!(!devices.is_empty(), "no device of this cfg's kind");
-    let executable = std::env::current_exe().expect("the test executable");
     for (place, (name, physical)) in devices.iter().enumerate() {
         let Some(kept) = encoded(name, physical, &indexed) else {
             continue;
@@ -645,41 +764,19 @@ fn every_device_with_capture_replay_draws_kept_commands_in_a_new_process() {
         let words: Vec<String> = [place as u64, kept.identity.len() as u64]
             .into_iter()
             .chain(kept.identity.iter().map(|&byte| byte.into()))
-            .chain(kept.captures.iter().flat_map(|capture| {
-                [
-                    (capture.class == MemoryClass::Shared).into(),
-                    capture.alloc_len,
-                    capture.offset,
-                    capture.len,
-                    capture.gpu_address,
-                    capture.opaque_buffer_address,
-                    capture.opaque_memory_address,
-                ]
-            }))
+            .chain(kept.captures.iter().flat_map(numbers_of))
             .chain([kept.records.len() as u64])
             .chain(kept.records.iter().map(|&byte| byte.into()))
             .map(|word| word.to_string())
             .collect();
-        let output = std::process::Command::new(&executable)
-            .args([
-                "--exact",
-                "tests::indirect_placed::replay_child",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(REPLAY_CHILD, words.join(","))
-            .output()
-            .expect("a child");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        let (text, status) = child(
+            "tests::indirect_placed::replay_child",
+            REPLAY_CHILD,
+            &words.join(","),
         );
-        println!("{text}");
         assert!(
-            output.status.success() && text.contains("draw again in a new process"),
-            "{name}: the new process: {:?}",
-            output.status
+            status.success() && text.contains("draw again in a new process"),
+            "{name}: the new process: {status:?}"
         );
     }
 }

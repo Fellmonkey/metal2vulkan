@@ -15,32 +15,32 @@
 //!   takes one run, and twenty binds after them make none.
 //! - Draws at levels 1 and 2, then 5, through the fragment function write texel `(0, 0)` of levels
 //!   1 and 2 and nothing else.
-//! - 4,097 textures of two levels, each bound to the kernel in one command buffer: the 4,097th's
-//!   dispatch is `Limit::LevelElements { max: 4096 }`, holding no run; once the first texture is
-//!   released and its command buffer has retired, the 4,097th's dispatch runs. Every run is back
-//!   once the device is gone ([`each_device`]'s gauges).
+//! - Textures of 2, 9, 3 and 5 levels in turn, each bound to the kernel, until a dispatch is
+//!   `Limit::LevelElements`, holding no run; a third of them released, and their runs filled by
+//!   textures of other counts; and every one released, after which 4,096 textures of nine levels
+//!   have runs and the next is refused, so no run stays cut. Every run is back once the device is
+//!   gone ([`each_device`]'s gauges).
 //! - `Metrics::level_field_commands` counts each dispatch and draw that pushes a texture's level
 //!   fields: one dispatch of the writing kernel, then one of a kernel that stores
 //!   `get_num_mip_levels` of a `texture2d<float, write>` (which answers 4), each one more; and the
 //!   two draws at levels 1 and 2 above, and the one at 5, three more.
-//!
-//! `llvm-as` assembles the functions; without it each test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::error::{Error, Limit};
-    use crate::tests::command::on_device::{each_device, finished, within, Arena};
+    use crate::tests::command::on_device::{each_device, ran, within, Arena};
     use crate::tests::compute::on_device::words;
-    use crate::tests::draw::on_device::{examples, pass, run, state as render_state, target};
+    use crate::tests::draw::on_device::{
+        examples, pass, put, state as render_state, target, texels_of,
+    };
     use crate::tests::draw::on_device::{vertices, Buffers};
-    use crate::tests::labels::Label;
     use crate::{
         ColorAttachmentDescriptor, ComputeCommandEncoder, ComputePipelineDescriptor,
         ComputePipelineState, Device, DispatchType, FunctionDescriptor, IndexClass, Library,
-        PixelFormat, PrimitiveType, Region, RenderPipelineDescriptor, StageSource, StorageMode,
-        Texture, TextureDescriptor, TextureType, TextureUsage,
+        PixelFormat, PrimitiveType, RenderPipelineDescriptor, StageSource, StorageMode, Texture,
+        TextureDescriptor, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// `level_write`: a kernel over `texture2d<float, write> t [[texture(0)]]` and `constant uint
     /// &lod [[buffer(0)]]` whose thread `(x, y)` writes `(x, y, lod, 1)` at texel `(x, y)` of
@@ -138,16 +138,9 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
     const SIDE: u32 = 8;
     const LEVELS: u32 = 4;
 
-    /// The library of `text`, or None where `llvm-as` is missing.
-    fn library(text: &str) -> Option<Library> {
-        match llvm_assemble_text(text) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("an owned function: {error:?}"),
-        }
+    /// The library of `text`.
+    fn library(text: &str) -> Library {
+        Library::from_air(&llvm_assemble_text(text)).expect("the library")
     }
 
     /// The state of `library`'s kernel `kernel`.
@@ -181,16 +174,9 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
     }
 
     /// Level `level` of the `RGBA32Float` texture, texel by texel, row by row.
-    fn level_texels(name: &str, texture: &Texture, level: u32) -> Vec<[f32; 4]> {
+    fn level_texels(texture: &Texture, level: u32) -> Vec<[f32; 4]> {
         let side = side(level);
-        let mut bytes = vec![0u8; (side * side * 16) as usize];
-        let region = Region {
-            origin: [0; 3],
-            size: [side, side, 1],
-        };
-        let row = u64::from(side) * 16;
-        (texture.get_bytes(&mut bytes, row, row * u64::from(side), region, level, 0))
-            .unwrap_or_else(|error| panic!("{name}: level {level}: {error}"));
+        let bytes = texels_of(texture, level, 0, (side * side * 16) as usize);
         let words: Vec<f32> = (bytes.as_chunks::<4>().0.iter())
             .map(|w| f32::from_le_bytes(*w))
             .collect();
@@ -204,11 +190,7 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
             let want: Vec<[f32; 4]> = (0..side * side)
                 .map(|i| want(level, i % side, i / side))
                 .collect();
-            assert_eq!(
-                level_texels(name, texture, level),
-                want,
-                "{name}: level {level}"
-            );
+            assert_eq!(level_texels(texture, level), want, "{name}: level {level}");
         }
     }
 
@@ -228,20 +210,7 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
                 .flat_map(|i| fill(level, i % side, i / side))
                 .flat_map(f32::to_le_bytes)
                 .collect();
-            let region = Region {
-                origin: [0; 3],
-                size: [side, side, 1],
-            };
-            let row = u64::from(side) * 16;
-            (texture.replace_region(
-                region,
-                level,
-                0,
-                crate::HostBytes::from(&bytes[..]),
-                row,
-                row * u64::from(side),
-            ))
-            .unwrap_or_else(|error| panic!("{name}: level {level}: {error}"));
+            put(&texture, level, 0, &bytes);
         }
         texture
     }
@@ -261,10 +230,8 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
 
     #[test]
     fn every_device_writes_the_levels_a_kernel_reads_from_a_buffer() {
-        let Some(library) = library(LEVEL_WRITE) else {
-            return;
-        };
-        each_device(Label::StorageLevels, |name, _, device| {
+        let library = library(LEVEL_WRITE);
+        each_device(|name, _, device| {
             let state = state(name, &device, &library);
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -283,9 +250,7 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
                 call(encoder.dispatch_threads([side(level), side(level), 1], [1, 1, 1]));
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             holds(name, &texture, |level, x, y| match level {
                 0..3 => [x as f32, y as f32, level as f32, 1.0],
                 _ => fill(level, x, y),
@@ -295,12 +260,8 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
 
     #[test]
     fn every_device_counts_the_dispatches_that_push_level_fields() {
-        let (Some(writes), Some(counts)) = (library(LEVEL_WRITE), library(LEVEL_COUNT)) else {
-            return;
-        };
-        each_device(Label::StorageLevelsCounted, |name, _, device| {
-            let counters = device.counters();
-            let pushed = || counters.metrics().level_field_commands;
+        let (writes, counts) = (library(LEVEL_WRITE), library(LEVEL_COUNT));
+        each_device(|name, _, device| {
             let writes = state(name, &device, &writes);
             let counts = kernel_state(name, &device, &counts, "level_count");
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
@@ -314,6 +275,7 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
             let call = |result: Result<(), Error>| {
                 result.unwrap_or_else(|error| panic!("{name}: {error}"))
             };
+            let pushed = || command_buffer.metrics_for_test().level_field_commands;
             let before = pushed();
             let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -329,19 +291,15 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
             call(encoder.dispatch_threads([1, 1, 1], [1, 1, 1]));
             encoder.end_encoding();
             assert_eq!(pushed() - before, 2, "{name}: the level count");
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             assert_eq!(words(&out)[0], LEVELS, "{name}: get_num_mip_levels");
         });
     }
 
     #[test]
     fn every_device_drops_a_write_past_the_level_count_and_at_nil() {
-        let Some(library) = library(LEVEL_WRITE) else {
-            return;
-        };
-        each_device(Label::StorageLevelsDropped, |name, _, device| {
+        let library = library(LEVEL_WRITE);
+        each_device(|name, _, device| {
             let state = state(name, &device, &library);
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -361,19 +319,15 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
                     .unwrap_or_else(|error| panic!("{name}: nil at level {level}: {error}"));
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             holds(name, &texture, fill);
         });
     }
 
     #[test]
     fn every_device_binds_a_texture_again_with_no_view_made() {
-        let Some(library) = library(LEVEL_WRITE) else {
-            return;
-        };
-        each_device(Label::StorageLevelsRebind, |name, _, device| {
+        let library = library(LEVEL_WRITE);
+        each_device(|name, _, device| {
             let counters = device.counters();
             let views = || counters.metrics().image_view_creates.count;
             let runs = || counters.gauges().level_elements;
@@ -413,9 +367,7 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
             );
             assert_eq!(runs(), 2, "{name}: the binds again");
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let written = |at: u32| {
                 move |level: u32, x: u32, y: u32| match level == at {
                     true => [x as f32, y as f32, level as f32, 1.0],
@@ -432,9 +384,7 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
 
     #[test]
     fn every_device_writes_a_level_a_fragment_function_reads_from_a_buffer() {
-        let (Some(examples), Some(library)) = (examples(), library(LEVEL_WRITE_FRAGMENT)) else {
-            return;
-        };
+        let (examples, library) = (examples(), library(LEVEL_WRITE_FRAGMENT));
         let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(examples.function("colored_vertex").expect("the function")),
         ));
@@ -443,9 +393,7 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
         )));
         descriptor.color_attachments[0] =
             Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        each_device(Label::StorageLevelsDraw, |name, _, device| {
-            let counters = device.counters();
-            let pushed = || counters.metrics().level_field_commands;
+        each_device(|name, _, device| {
             let state = render_state(name, &device, &descriptor);
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -468,14 +416,15 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
             call(encoder.set_vertex_buffer(Some(&positions), 0, 0));
             call(encoder.set_vertex_buffer(Some(&colors), 0, 1));
             call(encoder.set_fragment_texture(Some(&texture), 0));
-            let before = pushed();
+            let before = device.counters().metrics().level_field_commands;
             for level in [1u32, 2, 5] {
                 call(encoder.set_fragment_bytes(&level.to_le_bytes(), 0));
                 call(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
             }
             encoder.end_encoding();
-            assert_eq!(pushed() - before, 3, "{name}: the draws");
-            run(name, &command_buffer);
+            let pushed = command_buffer.metrics_for_test().level_field_commands;
+            assert_eq!(pushed - before, 3, "{name}: the draws");
+            ran(name, &command_buffer);
             holds(name, &texture, |level, x, y| match (level, x, y) {
                 (1 | 2, 0, 0) => [1.0, 2.0, level as f32, 1.0],
                 _ => fill(level, x, y),
@@ -485,65 +434,74 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
 
     #[test]
     fn every_device_fills_the_level_elements_past_their_capacity() {
-        let Some(library) = library(LEVEL_WRITE) else {
-            return;
-        };
-        each_device(Label::StorageLevelsFull, |name, _, device| {
+        let library = library(LEVEL_WRITE);
+        each_device(|name, _, device| {
             let counters = device.counters();
             let runs = || counters.gauges().level_elements;
             let state = state(name, &device, &library);
-            let _grant = (device.grant_indices(IndexClass::Texture, 1, 4097))
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 20_000))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 2, 2);
-            d.mipmap_level_count = 2;
-            d.usage = TextureUsage::SHADER_WRITE;
-            d.storage_mode = StorageMode::Private;
-            let mut textures: Vec<Texture> = (1..=4097)
-                .map(|index| {
-                    (device.new_texture(&d, Some(index)))
-                        .unwrap_or_else(|error| panic!("{name}: texture {index}: {error}"))
-                })
-                .collect();
             let queue = device.new_command_queue(2).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Concurrent))
+            let mut next = 1;
+            // Dispatches over new textures, of the level counts of `chains` in turn, until one is
+            // refused: those whose dispatches ran, which have all retired.
+            let mut filled = |chains: &[u32]| {
+                let before = runs();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer
+                    .compute_command_encoder(DispatchType::Concurrent))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            (encoder.set_compute_pipeline_state(&state))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            for (at, texture) in textures[..4096].iter().enumerate() {
-                (dispatch(&mut encoder, Some(texture), 1, 1))
-                    .unwrap_or_else(|error| panic!("{name}: texture {}: {error}", at + 1));
-            }
-            assert_eq!(runs(), 4096, "{name}");
-            match dispatch(&mut encoder, Some(&textures[4096]), 1, 1) {
-                Err(Error::Limit(limit)) => {
-                    assert_eq!(limit, Limit::LevelElements { max: 4096 }, "{name}")
+                (encoder.set_compute_pipeline_state(&state))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let mut textures: Vec<Texture> = Vec::new();
+                for &levels in chains.iter().cycle() {
+                    let (pixel, kind) = (PixelFormat::RGBA8Unorm, TextureType::Type2D);
+                    let mut d = TextureDescriptor::new(kind, pixel, 256, 1);
+                    d.mipmap_level_count = levels;
+                    d.usage = TextureUsage::SHADER_WRITE;
+                    d.storage_mode = StorageMode::Private;
+                    let texture = (device.new_texture(&d, Some(next)))
+                        .unwrap_or_else(|error| panic!("{name}: texture {next}: {error}"));
+                    next += 1;
+                    match dispatch(&mut encoder, Some(&texture), 1, 1) {
+                        Ok(()) => textures.push(texture),
+                        Err(Error::Limit(limit)) => {
+                            let max = 65_536;
+                            assert_eq!(limit, Limit::LevelElements { max }, "{name}");
+                            break;
+                        }
+                        Err(error) => panic!("{name}: texture {next}: {error}"),
+                    }
                 }
-                other => panic!("{name}: the 4,097th texture's dispatch: {other:?}"),
-            }
-            assert_eq!(runs(), 4096, "{name}: the refused dispatch holds no run");
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            drop(command_buffer);
-            drop(textures.remove(0));
-            within("the first texture's run", || runs() == 4095);
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Concurrent))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            (encoder.set_compute_pipeline_state(&state))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            (dispatch(&mut encoder, Some(&textures[4095]), 1, 1))
-                .unwrap_or_else(|error| panic!("{name}: the 4,097th texture, again: {error}"));
-            assert_eq!(runs(), 4096, "{name}");
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            drop(command_buffer);
-            drop(textures);
+                let held = runs() - before;
+                assert_eq!(
+                    held,
+                    textures.len() as u64,
+                    "{name}: a refused one has none"
+                );
+                encoder.end_encoding();
+                ran(name, &command_buffer);
+                textures
+            };
+            // Four textures of these counts take 2, 16, 4 and 8 elements.
+            let mut textures = filled(&[2, 9, 3, 5]);
+            let mixed = textures.len();
+            assert!((8700..8800).contains(&mixed), "{name}: {mixed}");
+            let mut at = 0;
+            textures.retain(|_| {
+                at += 1;
+                at % 3 != 0
+            });
+            within("a third's return", || runs() == textures.len() as u64);
+            let again = filled(&[3, 2, 9]);
+            assert!(again.len() > 1000, "{name}: {}", again.len());
+            drop((again, textures));
             within("every run's return", || runs() == 0);
+            // Whole again: as many runs of the longest as a new device has.
+            let longest = filled(&[9]);
+            assert_eq!(longest.len(), 4096, "{name}");
+            drop(longest);
+            within("every run's return, again", || runs() == 0);
         });
     }
 }
