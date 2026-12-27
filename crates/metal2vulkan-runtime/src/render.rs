@@ -528,6 +528,8 @@ pub(crate) struct Addresses {
     pub(crate) whole: bool,
     /// A field is [`FieldValue::TexelSwizzles`].
     pub(crate) texels: bool,
+    /// A field is [`FieldValue::HandleLevels`].
+    pub(crate) levels: bool,
 }
 
 impl Addresses {
@@ -539,6 +541,7 @@ impl Addresses {
                 FieldValue::ZeroAddress => of.zero = true,
                 FieldValue::IndirectRange => of.whole = true,
                 FieldValue::TexelSwizzles => of.texels = true,
+                FieldValue::HandleLevels => of.levels = true,
                 _ => {}
             }
         }
@@ -555,6 +558,8 @@ pub(crate) struct Draws {
     pub(crate) buffers: Vec<(usize, u32, Access)>,
     /// Each texture slot a function uses, likewise.
     pub(crate) textures: Vec<(usize, u32, Access)>,
+    /// The same slots, a bit each, by table.
+    pub(crate) texture_slots: [u128; TABLES],
     /// Each texture slot a function only queries, with its function, sorted: its interface entry
     /// samples, reads and writes nothing (`TextureAccess`), as a query of its width, height,
     /// depth, array length, level count or sample count reads no texel. A draw reads no
@@ -688,6 +693,10 @@ pub(crate) struct Draws {
     pub(crate) reaches_unbound: bool,
     /// Whether a function writes memory (`PipelineInterface::writes_memory`).
     pub(crate) writes_memory: bool,
+    /// Whether the images its functions touch are those its texture slots hold, which they only
+    /// read, and they write no memory: a pass whose first draw touches nothing earlier passes wrote
+    /// may run beside them (`crate::unordered`).
+    pub(crate) slots_alone: bool,
     /// The bytes of the push range the functions read, from 0.
     pub(crate) push_len: u32,
     /// Each field: where it goes, the tables it reads, and its value.
@@ -756,6 +765,84 @@ pub(crate) struct Draws {
 }
 
 impl Draws {
+    /// Whether every image its functions may read or write, but the pass's own attachments, is at a
+    /// slot of [`textures`](Self::textures), which they read alone, and no function writes memory:
+    /// what a draw touches is then what its slots hold ([`slots_alone`](Self::slots_alone)).
+    ///
+    /// Every field is named, with no `..`: a new one is said here to reach nothing more, or the
+    /// runtime does not compile.
+    fn reaches_slots_alone(&self) -> bool {
+        let Draws {
+            stored,
+            reads_unbound,
+            writes_unbound,
+            unbound_storage,
+            reaches_unbound,
+            writes_memory,
+            copies_commands,
+            encodes,
+            handle_float_images,
+            handle_float_writes,
+            handle_texel_reads,
+            // What a draw reads of buffers: a write of one orders itself (`crate::unordered`).
+            constant_data: _,
+            buffers: _,
+            queried: _,
+            texel_buffers: _,
+            usages: _,
+            extended_slots: _,
+            storage_reads: _,
+            formatless: _,
+            own_pixel: _,
+            bicubic: _,
+            levels: _,
+            bindings: _,
+            strides: _,
+            rotated_blend_color: _,
+            texel_swizzles: _,
+            push_len: _,
+            fields: _,
+            addresses: _,
+            offsets: _,
+            ids: _,
+            pushes_levels: _,
+            blocks: _,
+            spills: _,
+            first_instance_zero: _,
+            patches: _,
+            factor_stride: _,
+            factor_scale: _,
+            control_point_index_type: _,
+            records: _,
+            mesh_records: _,
+            patch_records: _,
+            selects_viewport: _,
+            stencil_bit: _,
+            // What it reads of its pass's attachments, which the pass answers for.
+            fetched: _,
+            planes_fetched: _,
+            in_place_colors: _,
+            in_place_textures: _,
+            inputs: _,
+            // The slots, the second planes of what they hold, and what is answered from other
+            // fields.
+            textures: _,
+            texture_slots: _,
+            planes: _,
+            early: _,
+            reaches_commands: _,
+            asks_textures: _,
+            lasts: _,
+            plain: _,
+            slots_alone: _,
+        } = self;
+        stored.is_empty()
+            && encodes.is_empty()
+            && !(*reads_unbound || *writes_unbound || *unbound_storage || *reaches_unbound)
+            && !(*writes_memory || *copies_commands)
+            && !(*handle_float_images || *handle_float_writes || *handle_texel_reads)
+    }
+
     /// What its functions may reach through a handle that only a content lowered for it reads or
     /// writes as Metal does.
     pub(crate) fn through_handles(&self) -> Handles {
@@ -826,6 +913,10 @@ pub(crate) struct RenderCompiled {
     /// declares may ask of the next draw though nothing bound changed ([`stands`](Self::stands));
     /// any resource past its slots; or what an earlier pass wrote, in its vertex stages.
     pub(crate) past_slots: bool,
+    /// Whether a draw of another state before it leaves more to ask than what is bound: it is
+    /// [`past_slots`](Self::past_slots), or may touch an image its slots don't hold
+    /// ([`Draws::slots_alone`]).
+    pub(crate) looks_again: bool,
     /// Whether a draw of points rasterizes them: the vertex function writes `[[point_size]]`, or
     /// the descriptor names the point class, under which Metal draws a point of a function that
     /// writes no size 1 pixel wide (the module writes `PointSize` 1.0). Under any other class
@@ -1512,6 +1603,8 @@ pub(crate) struct PipelineCall {
     pub(crate) line_width: bool,
     /// Its provoking vertex is a primitive's last ([`Raster::last`]); false for a link, as above.
     pub(crate) last_vertex: bool,
+    /// Its colour write masks, four bits an attachment from the lowest; 0 for a link, as above.
+    pub(crate) masks: u32,
 }
 
 /// For the device tests: the meeting of the two forms' makes of one make of both
@@ -2473,6 +2566,7 @@ fn draws(
                     texel_swizzles[at] = true;
                     FieldValue::TexelSwizzles
                 }
+                PushField::HandleLevels => FieldValue::HandleLevels,
                 PushField::TessellationFactorAddress => FieldValue::TessellationFactors,
                 PushField::TessellationFactorInstanceStride => FieldValue::TessellationFactorStride,
                 PushField::TessellationFactorScale => {
@@ -2675,6 +2769,8 @@ fn draws(
         unbound_storage: translated.unbound_storage_textures,
         reaches_unbound: translated.reaches_unbound_handles,
         writes_memory: translated.writes_memory,
+        slots_alone: false,
+        texture_slots: [0; TABLES],
         push_len,
         fields,
         addresses,
@@ -2708,13 +2804,16 @@ fn draws(
         || !draws.bicubic.is_empty()
         || !draws.levels.is_empty();
     draws.reaches_commands = draws.copies_commands || !draws.encodes.is_empty();
+    draws.slots_alone = draws.reaches_slots_alone();
+    for &(table, slot, _) in &draws.textures {
+        draws.texture_slots[table] |= 1 << slot;
+    }
     draws.lasts = !(draws.patches
         || draws.first_instance_zero
         || draws.pushes_levels
         || draws.stencil_bit.is_some());
     draws.plain = draws.lasts
         && draws.fetched.is_empty()
-        && draws.in_place_colors.is_empty()
         && draws.offsets.is_some()
         && !(draws.writes_unbound || draws.unbound_storage || draws.writes_memory)
         && !(draws.planes || draws.inputs || draws.records || mesh)
@@ -2935,11 +3034,16 @@ impl Fixed {
         let factor =
             |factor: metal2vulkan::vk::BlendFactor| vk::BlendFactor::from_raw(factor.as_raw());
         let op = |op: metal2vulkan::vk::BlendOp| vk::BlendOp::from_raw(op.as_raw());
+        let logic_op = (g.logic_op).map(|op| vk::LogicOp::from_raw(op.as_raw()));
+        // An absent attachment's element is the first present one's, its format with it, so equal
+        // elements stay equal.
+        let present = g.color_attachments.iter().flatten().next();
         let blends = (g.color_blend_attachments().into_iter())
-            .map(|(mask, blend)| {
+            .zip(&g.color_attachments)
+            .map(|((mask, blend), attachment)| {
                 let state = vk::PipelineColorBlendAttachmentState::default()
                     .color_write_mask(vk::ColorComponentFlags::from_raw(mask.as_raw()));
-                match blend {
+                let state = match blend {
                     Some(blend) => state
                         .blend_enable(true)
                         .src_color_blend_factor(factor(blend.src_color))
@@ -2949,6 +3053,13 @@ impl Fixed {
                         .dst_alpha_blend_factor(factor(blend.dst_alpha))
                         .alpha_blend_op(op(blend.alpha_op)),
                     None => state,
+                };
+                match (attachment.as_ref().or(present), logic_op) {
+                    (Some(attachment), None) => kept_alpha_unwritten(
+                        state,
+                        vk::Format::from_raw(attachment.format.as_raw()),
+                    ),
+                    _ => state,
                 }
             })
             .collect();
@@ -2977,7 +3088,7 @@ impl Fixed {
             alpha_to_one: g.alpha_to_one,
             sample_mask: g.sample_mask,
             blends,
-            logic_op: (g.logic_op).map(|op| vk::LogicOp::from_raw(op.as_raw())),
+            logic_op,
             colors,
             planes: 0,
             imageless: 0,
@@ -2988,6 +3099,47 @@ impl Fixed {
                 .flat_map(|stage| &stage.fields)
                 .any(|field| field.field == PushField::DepthRangeFold),
         }
+    }
+}
+
+/// `state` of an attachment of `format` in a pipeline without a logic operation, its alpha left
+/// out of the write mask where the blend stores the alpha it read: alpha factors `ZERO` and `ONE`
+/// under `ADD`, into a format of unsigned normalized alpha.
+///
+/// The two states store the same bits. Vulkan's result is `As0 * 0 + Ad * 1` with each value
+/// clamped to `[0, 1]` before the blend, computed at no less than the format's precision, so it is
+/// `Ad`; and without the bit "the value in memory is unmodified". What the clamp makes of a NaN is
+/// the device's, and `Ad` one of its answers. An sRGB format's alpha is linear.
+/// Alpha to coverage and alpha to one read the shader's alpha before the blend, and a second
+/// output is no factor of this alpha. Every other state is `state`: a float format clamps
+/// nothing, and an infinite alpha times 0 is no 0; a signed normalized one has two codes of -1, of
+/// which a write may change one into the other; and a logic operation takes the blend's place.
+///
+/// A program that sets both states for one fragment function has it compiled once with it, where the
+/// driver compiles the shader again for each write mask, as NVIDIA's does
+/// (`tests::kept_alpha`).
+pub(crate) fn kept_alpha_unwritten(
+    state: vk::PipelineColorBlendAttachmentState,
+    format: vk::Format,
+) -> vk::PipelineColorBlendAttachmentState {
+    use vk::Format as F;
+    let normalized = matches!(
+        format,
+        F::R8G8B8A8_UNORM
+            | F::R8G8B8A8_SRGB
+            | F::B8G8R8A8_UNORM
+            | F::B8G8R8A8_SRGB
+            | F::A2R10G10B10_UNORM_PACK32
+            | F::A2B10G10R10_UNORM_PACK32
+            | F::R16G16B16A16_UNORM
+    );
+    let kept = state.blend_enable == vk::TRUE
+        && state.alpha_blend_op == vk::BlendOp::ADD
+        && state.src_alpha_blend_factor == vk::BlendFactor::ZERO
+        && state.dst_alpha_blend_factor == vk::BlendFactor::ONE;
+    match normalized && kept {
+        true => state.color_write_mask(state.color_write_mask & !vk::ColorComponentFlags::A),
+        false => state,
     }
 }
 
@@ -3486,6 +3638,7 @@ impl RenderCompiled {
             named,
             word_handles: handles.unwrap_or(false),
             past_slots,
+            looks_again: past_slots || !draws.slots_alone,
             rasterizes_points: pipeline.graphics.writes_point_size
                 || content.class == PrimitiveTopologyClass::Point,
             interpolates_at_sample: pipeline.graphics.interpolates_at_sample,
@@ -3764,12 +3917,11 @@ impl RenderCompiled {
     }
 
     /// Whether a draw through handles still runs this content, of the kinds `held`, and its plain
-    /// `VkPipeline`: what lives on the device now, a texture declared written through its storage
-    /// alias (`aliased`) and a heap declared (`heaps`) ask nothing else.
-    pub(crate) fn stands(&self, held: Kinds, aliased: bool, heaps: bool) -> bool {
+    /// `VkPipeline`: what lives on the device now and a heap declared (`heaps`) ask nothing else.
+    pub(crate) fn stands(&self, held: Kinds, heaps: bool) -> bool {
         let through = self.draws.through_handles();
         let words = self.word_handles && self.own.words.is_some();
-        Kinds::reached(&self.core.counters, through, aliased).reads_under(held)
+        Kinds::reached(&self.core.counters, through, false).reads_under(held)
             && WordsRun::of(&self.core, false, words, heaps) == WordsRun::Plain
     }
 
@@ -4164,6 +4316,7 @@ impl RenderCompiled {
             ordered_blend: false,
             line_width: false,
             last_vertex: false,
+            masks: 0,
         });
         let began = host_time();
         // The libraries hold what the driver compiled: a link has nothing of its own to list.
@@ -4469,6 +4622,8 @@ impl RenderCompiled {
             ),
             line_width: states.contains(&vk::DynamicState::LINE_WIDTH),
             last_vertex: raster.last,
+            masks: (fixed.blends.iter().rev())
+                .fold(0, |all, blend| all << 4 | blend.color_write_mask.as_raw()),
         });
         if subset.is_empty() {
             return made_through_cache(core, &self.origin, key, CREATE, |cache, feedback| {

@@ -553,8 +553,12 @@ builds: the Mesa and LLVM the conformance ledger's llvmpipe rows hold on.
   with AVX, give a 128-bit run `GALLIUM_OVERRIDE_CPU_CAPS=sse4.1` too, as CI does: it takes AVX away
   from llvmpipe, whose default is then 128 bits.
   Without AVX, LLVM crashes as llvmpipe compiles for one device test
-  (`every_device_renders_extended_range_targets_as_metal_stores_them`), which CI runs at 128 bits on
-  its own, without the override. Give each of the two forms a cache of its own too.
+  (`every_device_renders_extended_range_targets_as_metal_stores_them`), and without F16C, which the
+  override takes away too, Mesa 26.2.4 answers a NaN test of a value widened from `half`, which `pow`
+  makes, wrongly or crashes on it; the kernel of
+  `every_device_answers_a_half_powr_of_zero_and_below_as_metal_does` also holds a half `pow`. CI runs
+  these two at 128 bits on their own, without the override. Give each of the two forms a cache of its
+  own too.
 
 ## The private corpus
 
@@ -893,8 +897,8 @@ its declared identity; each case is judged against its row.
   device through the runtime and writes its report: the runtime's counters for each group of
   command buffers it waited for, each frame and the whole play, the census of written words that
   look like addresses (they play as recorded, but those in a buffer's range the stream noted
-  escaped, which move with it) and the address arguments it moved,
-  and a SHA-256 of each checked buffer or texture against the recorded one. `command-replay dump`
+  escaped, which move with it before a command that may read them as addresses) and the address
+  arguments it moved, and a SHA-256 of each checked buffer or texture against the recorded one. `command-replay dump`
   prints a stream's calls.
 
 ## The product bug loop

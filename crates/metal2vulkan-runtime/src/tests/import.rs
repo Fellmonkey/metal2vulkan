@@ -112,14 +112,11 @@ fn a_dma_buf_takes_the_first_offered_type_or_a_coherent_type_of_its_device_memor
     ]);
     assert_eq!(dma_buf_type(handle, true, 0x7f, 0b111, &iris), Ok(1));
     assert_eq!(dma_buf_type(handle, true, 0b101, 0b111, &iris), Ok(2));
-    // Nothing coherent offered, or nothing coherent listed: refused.
-    for (offered, listed) in [(0b001, 0b111), (0b111, 0b001)] {
-        assert_eq!(
-            dma_buf_type(handle, true, offered, listed, &iris),
-            refused(offered, listed),
-            "offered {offered:#x}, listed {listed:#x}"
-        );
-    }
+    // Nothing coherent listed: refused.
+    assert_eq!(
+        dma_buf_type(handle, true, 0b111, 0b001, &iris),
+        refused(0b111, 0b001)
+    );
     // A coherent device-local type of another heap than the first offered type's: refused.
     let apart = table(&[(dl, 0), (dl | hv | hc, 1)]);
     assert_eq!(
@@ -172,6 +169,75 @@ fn a_dma_buf_takes_the_first_offered_type_or_a_coherent_type_of_its_device_memor
         dma_buf_type(handle, true, 0, 0b111, &iris),
         refused(0, 0b111)
     );
+}
+
+/// A dma-buf of a device's own memory: over RADV's types on a Radeon RX 7900 XTX, whose driver
+/// offers for a buffer object with no CPU access the device-local types the host does not map, the
+/// rule takes the first of them, whatever the Shared type, and the import is of the class Private;
+/// none where the buffer does not list it, and none where the query offers any other type beside
+/// them that the rule for the consumer's pages does not take.
+#[cfg(unix)]
+#[test]
+fn a_dma_buf_of_device_memory_alone_takes_the_first_type_offered() {
+    use crate::import::dma_buf_type;
+    use ash::vk::MemoryPropertyFlags as F;
+    let (dl, hv, hc, cached) = (
+        F::DEVICE_LOCAL,
+        F::HOST_VISIBLE,
+        F::HOST_COHERENT,
+        F::HOST_CACHED,
+    );
+    let handle = ImportHandle::DmaBuf;
+    let refused = |offered, listed| {
+        Err(Limit::ImportType {
+            handle,
+            offered,
+            listed,
+        })
+    };
+    // 0, 1 and 6 device memory alone, 3 and 4 device memory the host maps.
+    let types = table(&[
+        (dl, 1),
+        (dl, 1),
+        (hv | hc, 0),
+        (dl | hv | hc, 1),
+        (dl | hv, 1),
+        (hv | hc | cached, 0),
+        (dl, 1),
+    ]);
+    assert_eq!(types.unmapped, 0b100_0011);
+    for coherent in [true, false] {
+        let of = |offered, listed| dma_buf_type(handle, coherent, offered, listed, &types);
+        assert_eq!(of(0b100_0011, 0x7f), Ok(0), "{coherent}");
+        assert_eq!(of(0b100_0010, 0x7f), Ok(1), "{coherent}");
+    }
+    let of = |offered, listed| dma_buf_type(handle, true, offered, listed, &types);
+    // The first offered, not listed.
+    assert_eq!(of(0b11, 0b10), refused(0b11, 0b10));
+    // Beside a type of device memory the host maps and that is coherent, that one, as ever.
+    assert_eq!(of(0b1011, 0x7f), Ok(3));
+    // Beside one that is not coherent: neither rule.
+    assert_eq!(of(0b1_0001, 0x7f), refused(0b1_0001, 0x7f));
+    // NVIDIA's types on an RTX 2080, whose driver offers one with no property flag first for any
+    // dma-buf: device memory's is the type after it, and the host's stays refused.
+    let nvidia = table(&[
+        (F::empty(), 1),
+        (dl, 0),
+        (dl, 0),
+        (hv | hc, 1),
+        (hv | hc | cached, 1),
+        (dl | hv | hc, 2),
+    ]);
+    assert_eq!(nvidia.bare, 0b1);
+    assert_eq!(dma_buf_type(handle, true, 0b11, 0x3b, &nvidia), Ok(1));
+    for offered in [0b1, 0x11] {
+        assert_eq!(
+            dma_buf_type(handle, true, offered, 0x3b, &nvidia),
+            refused(offered, 0x3b)
+        );
+    }
+    // None offered.
+    assert_eq!(of(0, 0x7f), refused(0, 0x7f));
 }
 
 /// The dma-buf rule over Meteor Lake's types under Mesa's Intel driver and the i915 kernel driver
@@ -286,11 +352,11 @@ fn a_dma_buf_is_refused_where_the_shared_type_is_not_host_coherent() {
         Ok(1)
     );
     assert_eq!(
-        dma_buf_type(ImportHandle::DmaBuf, !held, 0b001, 0b111, rule),
+        dma_buf_type(ImportHandle::DmaBuf, !held, 0b001, 0b110, rule),
         Err(Limit::ImportType {
             handle: ImportHandle::DmaBuf,
             offered: 0b001,
-            listed: 0b111
+            listed: 0b110
         })
     );
 }

@@ -71,6 +71,7 @@ mod depth_stencil_route;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_zeros;
 mod device;
+mod device_dma_buf;
 mod disjoint_overs;
 mod dispatch_tiles;
 mod dma_buf_modifier;
@@ -119,6 +120,8 @@ mod half_fma;
 mod half_simd_reductions;
 mod handed_back;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod handle_levels;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod handler_lines;
 mod hazard;
 mod heap;
@@ -147,6 +150,7 @@ mod interleave;
 mod interpolation;
 mod interpolation_exact;
 mod kept;
+mod kept_alpha;
 mod kept_libraries;
 mod kernel_map;
 mod kernel_variants;
@@ -172,6 +176,7 @@ mod loaded_pointer_ends;
 mod lock_spread;
 #[cfg(m2v_gpu)]
 mod locks;
+mod loop_regions;
 mod lost_progress;
 mod lost_writes;
 mod lowered;
@@ -242,6 +247,7 @@ mod pass_barriers;
 mod pass_counts;
 mod pass_cut;
 mod pass_join;
+mod passes_apart;
 mod past;
 mod patch;
 mod payload_flags;
@@ -256,6 +262,7 @@ mod point_size_note;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod pointers_before_an_address;
 mod pool_reach;
+mod powr_of_zero_and_below;
 mod present;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod primitive_restart;
