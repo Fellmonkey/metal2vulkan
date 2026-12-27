@@ -108,6 +108,7 @@ fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Declared> {
     mb.set_quantize_form(plan.families.arith.quantize);
     mb.set_native_half(plan.families.arith.native_half);
     mb.set_native_half_nans(plan.families.arith.native_half_nans);
+    mb.set_half_signs(plan.families.arith.half_signs);
     mb.set_sixteen_bit_half(plan.families.arith.sixteen_bit_half);
     // An object or mesh entry calls the walked body: the body reads each builtin input through
     // the copy the entry stores (`mesh::wrap_entry`).
@@ -814,12 +815,15 @@ impl<'a> EmitCx<'a> {
     }
 
     /// Push field `field` as the push block or the stage's `ArgumentTable` holds it, whatever the
-    /// function derives it from ([`EmitCx::derives`]).
+    /// function derives it from ([`EmitCx::derives`]); a mesh command's region, as its record does.
     pub(crate) fn held_push_field(
         &mut self,
         fb: &mut FunctionBuilder<'_>,
         field: PushField,
     ) -> BResult<SValue> {
+        if field == PushField::DispatchRegion && stage_io::record::reads_mesh_region(self) {
+            return stage_io::record::mesh_region(self, fb);
+        }
         let member = self.decl.push.iter().find(|m| m.field == field).copied();
         let (Some(member), Some(g)) = (member, self.decl.push_global) else {
             // A field the push block does not hold is in the stage's `ArgumentTable`, which the

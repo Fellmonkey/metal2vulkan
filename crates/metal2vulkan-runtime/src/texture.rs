@@ -77,7 +77,7 @@ use metal2vulkan::metal::format::{
     self as formats, bicubic_texels_word, ExtendedRange, FormatEmulation, WordAttachment,
     YCbCrMatrix, YCbCrRange,
 };
-use metal2vulkan::metal::resource_word::TextureWord;
+use metal2vulkan::metal::resource_word::{TexelSwizzle, TextureWord};
 use metal2vulkan::metal::{
     PixelFormat, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
 };
@@ -342,6 +342,10 @@ pub(crate) struct TextureInner {
     /// making: another such texture in its place at a slot a function only reads changes the slot's
     /// eight bytes and nothing else (`crate::render_encoder`).
     plain: bool,
+    /// It would be [`plain`](Self::plain) but that it lies over a buffer, in place or in an image of
+    /// its own: a draw that samples it asks its ID, and what the bytes under it ask
+    /// (`crate::over`).
+    plain_over: bool,
     /// Its view as unsigned integers of a texel's bytes, of a multisample colour texture, and the
     /// fetch tail's element that names it: made at the first copy that reads its samples through
     /// it ([`TextureObject::units_element`]), and freed with the texture.
@@ -2320,6 +2324,10 @@ impl Image {
         let every = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
         let barrier = |old, new| moved(self.image, whole(self.aspects), old, new);
         let Some(zero) = self.zero else {
+            // Over a buffer's memory the bytes are the buffer's, which a change of layout keeps
+            // (section 7.1.1) but a driver may write anew, beside what the host writes. By Mesa
+            // 26.3.1's source RADV writes nothing for a linear image, nor does ANV up to Gfx12;
+            // what ANV does on Xe2, and NVIDIA's driver, is not read.
             let first = barrier(first, self.home)
                 .src_stage_mask(vk::PipelineStageFlags2::NONE)
                 .src_access_mask(vk::AccessFlags2::NONE)
@@ -2629,6 +2637,9 @@ impl Drop for TextureInner {
         }
         if let Some(gauge) = self.padded_gauge() {
             core.counters.fall(gauge);
+        }
+        if self.texel_swizzle().is_some() {
+            core.counters.fall(Gauge::SwizzledTextureBuffers);
         }
         // Its buffer keeps its image for a copy back.
         let mut kept = false;
@@ -3612,6 +3623,7 @@ impl Device {
             two_plane: false,
             clear_converted,
             plain: false,
+            plain_over: false,
             planes: None,
             rows: None,
             transient_fetch: None,
@@ -4218,6 +4230,7 @@ impl Device {
             two_plane,
             clear_converted,
             plain: false,
+            plain_over: false,
             planes,
             rows,
             stencil: Made::default(),
@@ -4232,7 +4245,7 @@ impl Device {
                 None => None,
             },
         };
-        inner.plain = inner.reads_plain();
+        (inner.plain, inner.plain_over) = inner.reads_plain();
         inner.note_extended();
         // Over a buffer of no device copy, the commands track what they write while it lives
         // (`crate::over`).
@@ -8893,6 +8906,13 @@ pub(crate) fn live_padded_plane(counters: &Counters) -> Option<PixelFormat> {
         .map(|&(format, _)| format)
 }
 
+/// The refusal of a function the consumer compiled, which the runtime does not lower to apply the
+/// swizzle of a texture buffer it reads: the one bound at its texture slot `slot`, or one it may
+/// reach through a handle while one lives.
+pub(crate) fn unswizzled(slot: Option<u32>) -> Error {
+    Error::Unsupported(Gap::TextureBufferSwizzle { slot })
+}
+
 /// The refusal of a function that would read or write a texture of `pixel_format`, held in another
 /// format's codes, and was not lowered for one.
 pub(crate) fn unconverted(pixel_format: PixelFormat) -> Error {
@@ -8916,31 +8936,37 @@ impl TextureInner {
     }
 
     /// Whether it is [`plain`](Self::plain): an image of its own format at an index, of a usage
-    /// that lets shaders read it. A swizzle is in the ID's element, and that no pass reads one in
-    /// place is asked of an attachment. Not one a draw looks at beside its ID: one swizzled that a
-    /// function may read as storage, whose swizzle a content lowered for it applies; one only a
-    /// function lowered for it reads (4:2:2 pairs, two planes, an extended-range format's codes),
-    /// one with a storage alias, a texture buffer, one over a buffer or a surface's
-    /// memory, one in a Shared heap, a `Memoryless` one, and one whose element names another layout than its home.
-    fn reads_plain(&self) -> bool {
+    /// that lets shaders read it. A swizzle is in the ID's element; that no pass reads one in
+    /// place is asked of an attachment, and a function that reads one as storage, whose swizzle a
+    /// content lowered for it applies, is asked by its slot. Not one a draw looks at beside its ID:
+    /// one only a function lowered for it reads (4:2:2 pairs, two planes, an extended-range
+    /// format's codes), one with a storage alias, a texture buffer, one over a buffer or a
+    /// surface's memory, one in a Shared heap, a `Memoryless` one, and one whose element names
+    /// another layout than its home. And whether it would be but that it lies over a buffer, not a
+    /// tiled one, whose memory is no device copy ([`plain_over`](Self::plain_over)).
+    fn reads_plain(&self) -> (bool, bool) {
         let own = |image: &Image| match &image._under {
             Some(Under::Heap { block, .. }) => block.memory.class != MemoryClass::Shared,
             _ => image.aliases().is_none(),
         };
-        self.index.is_some()
+        let read = self.index.is_some()
             && usage_taken(&self.descriptor).contains(TextureUsage::SHADER_READ)
-            && self.storage_swizzle().is_none()
             && self.emulation == FormatEmulation::Direct
             && self.descriptor.storage_mode != StorageMode::Memoryless
             && self.image_of().is_some_and(|image| own(image))
             && self.alias.is_none()
             && self.unasked.is_none()
-            && self.named.is_none()
             && self.fed.is_none()
-            && self.rows.is_none()
             && !self.two_plane
             && self.surface_plane().is_none()
-            && self.transient_fetch.is_none()
+            && self.transient_fetch.is_none();
+        let over = |named: &Named| {
+            matches!(named.form, Form::InPlace | Form::Copied(_)) && named.buffer.held().1.is_none()
+        };
+        match &self.named {
+            None => (read, false),
+            Some(named) => (false, read && over(named)),
+        }
     }
 
     /// Whether it is an image of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB` that shaders may read through
@@ -9382,14 +9408,28 @@ impl TextureInner {
     }
 
     /// The swizzle its texels are sampled and read through: a view's over its parent's, else its
-    /// descriptor's; a texture buffer's, and a view of one's, each channel's own, as its swizzle
-    /// leaves its format's read unchanged (`texel_swizzle`).
+    /// descriptor's; each channel's own for a texture buffer, or a view of one, whose swizzle
+    /// leaves its format's read unchanged (`metal::format::swizzle_reads_unchanged`).
     fn reads(&self) -> TextureSwizzleChannels {
         match (&self.view, &self.body) {
             (Some(view), _) => view.reads,
-            (None, Body::Texels(_)) => TextureSwizzleChannels::DEFAULT,
+            (None, Body::Texels(_)) => self
+                .texel_swizzle()
+                .unwrap_or(TextureSwizzleChannels::DEFAULT),
             (None, Body::Image(_)) => self.descriptor.swizzle,
         }
+    }
+
+    /// The swizzle a function that reads it applies, where it is a texture buffer made or viewed
+    /// with one that changes its format's read, past its width included: a texel buffer view maps
+    /// none and its resource ID's word is the unswizzled one, so only a content lowered to look the
+    /// swizzle up reads it as Metal does (`LoweringInputs::texel_swizzles`,
+    /// `crate::texel_swizzles`).
+    pub(crate) fn texel_swizzle(&self) -> Option<TextureSwizzleChannels> {
+        let d = &self.descriptor;
+        (matches!(self.body, Body::Texels(_))
+            && !formats::swizzle_reads_unchanged(d.pixel_format, d.swizzle))
+        .then_some(d.swizzle)
     }
 
     /// The swizzle a function that reads it as storage applies, where it has one and its usage
@@ -9572,8 +9612,7 @@ impl Texture {
     /// through either element, so a slot reading through its storage element takes it.
     ///
     /// Err: as [`Texture::new_texture_view`]; [`Gap::TextureFormat`] for a swizzle source this
-    /// crate does not know; of a texture buffer, [`Gap::TextureBufferSwizzle`] for a swizzle that
-    /// changes its format's read, naming it.
+    /// crate does not know.
     pub fn new_texture_view_with_swizzle(
         &self,
         pixel_format: PixelFormat,
@@ -10339,6 +10378,7 @@ impl Texture {
                 two_plane,
                 clear_converted,
                 plain: false,
+                plain_over: false,
                 planes: None,
                 rows: None,
                 transient_fetch: None,
@@ -10347,7 +10387,7 @@ impl Texture {
                 resolved: PlacedView::default(),
                 parts: PartFetches::new(plan.natural.into()),
             };
-            view.plain = view.reads_plain();
+            (view.plain, view.plain_over) = view.reads_plain();
             view.note_extended();
             Texture {
                 inner: Arc::new(view),
@@ -10461,6 +10501,7 @@ impl Texture {
             two_plane,
             clear_converted: inner.clear_converted,
             plain: false,
+            plain_over: false,
             planes: None,
             rows: None,
             transient_fetch: None,
@@ -10470,7 +10511,7 @@ impl Texture {
             parts: PartFetches::new(vk::ComponentMapping::default()),
             core,
         };
-        made.plain = made.reads_plain();
+        (made.plain, made.plain_over) = made.reads_plain();
         made.note_extended();
         Ok(Texture {
             inner: Arc::new(made),
@@ -10487,8 +10528,7 @@ impl Texture {
     ///
     /// Err: [`Refusal::TextureViewFormat`] for a pixel format Metal views it in under no usage;
     /// [`Gap::TextureView`] of [`TextureViewKind::TextureBuffer`] for another texture type;
-    /// [`Gap::TextureBufferSwizzle`] for a swizzle that changes `pixel_format`'s read
-    /// ([`texel_swizzle`]); as [`Buffer::new_texture`] of its descriptor, but for the swizzle's
+    /// as [`Buffer::new_texture`] of its descriptor, but for the swizzle's
     /// refusal with writes, which Metal makes of a texture's own descriptor alone.
     fn texel_view(
         &self,
@@ -10512,7 +10552,6 @@ impl Texture {
             }));
         };
         let swizzle = swizzle.unwrap_or(p.swizzle);
-        texel_swizzle(pixel_format, swizzle)?;
         let d = TextureDescriptor {
             pixel_format,
             swizzle,
@@ -12833,6 +12872,12 @@ pub(crate) trait TextureObject {
         self.object().plain
     }
 
+    /// Whether it would be [`plain`](Self::plain) but that it lies over a buffer, in place or in an
+    /// image of its own.
+    fn plain_over(&self) -> bool {
+        self.object().plain_over
+    }
+
     /// The usage a function's use of it at a texture slot asks of it
     /// (`crate::pipeline::slot_usage`, [`Refusal::TextureUsageAtSlot`]): its descriptor's, Metal's
     /// unknown usage as the four uses Metal answers for it, and `BlockWritesOnly` with
@@ -13467,8 +13512,7 @@ impl Buffer {
     /// buffer; [`Refusal::TextureIndex`] and [`Refusal::IndicesNotGranted`] as
     /// [`Device::new_texture`]; [`Limit::TextureSize`] for a width past the device's
     /// `maxTexelBufferElements`; [`Gap::TextureFormat`] as
-    /// [`Device::minimum_texture_buffer_alignment`]; [`Gap::TextureBufferSwizzle`] for a swizzle
-    /// that changes its format's read; [`Gap::TextureOverBuffer`] where its first texel in the
+    /// [`Device::minimum_texture_buffer_alignment`]; [`Gap::TextureOverBuffer`] where its first texel in the
     /// bytes shaders reach is off the alignment, the buffer's own place there being off it;
     /// [`Error::Vulkan`] where the view cannot be made.
     pub fn new_texture(
@@ -14217,8 +14261,7 @@ fn texel_form(core: &Core, pf: PixelFormat, usage: TextureUsage) -> Result<Texel
 /// [`Refusal::TextureArrayLength`], [`Refusal::TextureSampleCount`],
 /// [`Refusal::TextureLevelCount`] and [`Refusal::TextureSwizzleWithWrites`] for any other,
 /// [`Refusal::ChromaPairs`] for a 4:2:2 format, [`Refusal::DepthStencilTextureType`] for a depth or
-/// stencil one;
-/// [`Gap::TextureBufferSwizzle`] for a swizzle that changes its format's read ([`texel_swizzle`]).
+/// stencil one.
 fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
     depth_stencil_type(d)?;
     let refused = |refusal| Err(Error::Refused(refusal));
@@ -14257,26 +14300,7 @@ fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
     {
         return refused(Refusal::TextureSwizzleWithWrites);
     }
-    texel_swizzle(d.pixel_format, d.swizzle)?;
     Ok(usage)
-}
-
-/// Checks the swizzle a texture buffer of `pixel_format` is read through, made with it
-/// ([`Buffer::new_texture`]) or viewed through it ([`Texture::new_texture_view_with_swizzle`]):
-/// one that leaves the format's read unchanged at every texel, past the width included
-/// (`metal::format::swizzle_reads_unchanged`), is read through the texture buffer's own buffer
-/// view as it is, which maps no swizzle, and its resource ID's word is the unswizzled one.
-///
-/// Err: [`Gap::TextureBufferSwizzle`] for any other, which Metal applies to every read, and
-/// which neither a buffer view nor a texture buffer's resource ID carries.
-fn texel_swizzle(pixel_format: PixelFormat, swizzle: TextureSwizzleChannels) -> Result<(), Error> {
-    match formats::swizzle_reads_unchanged(pixel_format, swizzle) {
-        true => Ok(()),
-        false => Err(Error::Unsupported(Gap::TextureBufferSwizzle {
-            pixel_format,
-            swizzle,
-        })),
-    }
 }
 
 /// The elements of the view of a texture buffer of `d`'s width in `form`: its texels, or where
@@ -14463,6 +14487,14 @@ impl Device {
                 pixel_format: d.pixel_format,
             }));
         }
+        // A swizzle the format's read shows, which shaders read from the device's table.
+        let swizzle = match formats::swizzle_reads_unchanged(d.pixel_format, d.swizzle) {
+            true => TexelSwizzle::default(),
+            false => TexelSwizzle::of(d.swizzle),
+        };
+        if swizzle != TexelSwizzle::default() {
+            crate::texel_swizzles::address(core)?;
+        }
         // SAFETY: the buffer is the device's, of both texel-buffer usages, whose format features
         // the format holds (`texel_form`); the range lies in its block's bytes, at the alignment
         // both usages take, its elements no more than `maxTexelBufferElements`.
@@ -14481,7 +14513,12 @@ impl Device {
                 // SAFETY: the view lives until the reaper frees it, once the texture buffer's
                 // elements are null or another object's.
                 let placed = unsafe {
-                    (core.arrays).place_texels(&core.device, &core.counters, index, views)
+                    (core.arrays).place_texels(
+                        &core.device,
+                        &core.counters,
+                        (index, views),
+                        (&core.texel_swizzles, swizzle),
+                    )
                 };
                 match placed {
                     Ok(owner) => Some((index, owner)),
@@ -14559,6 +14596,7 @@ impl Device {
             two_plane: false,
             clear_converted,
             plain: false,
+            plain_over: false,
             planes: None,
             rows: None,
             transient_fetch: None,
@@ -14569,6 +14607,9 @@ impl Device {
         };
         if form.words.is_some() {
             core.counters.rise(Gauge::WordTextureBuffers);
+        }
+        if inner.texel_swizzle().is_some() {
+            core.counters.rise(Gauge::SwizzledTextureBuffers);
         }
         Ok(Texture {
             inner: Arc::new(inner),
@@ -14863,6 +14904,7 @@ impl Device {
             two_plane: false,
             clear_converted,
             plain: false,
+            plain_over: false,
             planes: None,
             rows: None,
             transient_fetch: None,
@@ -14871,7 +14913,7 @@ impl Device {
             resolved: PlacedView::default(),
             parts: PartFetches::new(plan.natural.into()),
         };
-        inner.plain = inner.reads_plain();
+        (inner.plain, inner.plain_over) = inner.reads_plain();
         inner.note_extended();
         let texture = Texture {
             inner: Arc::new(inner),

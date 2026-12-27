@@ -29,6 +29,7 @@ mod border;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod budget;
 mod buffer_accesses;
+mod buffer_makes;
 mod cache;
 mod capture_replay;
 mod choice;
@@ -116,6 +117,7 @@ mod function_tables;
 mod gpu_span;
 mod half_fma;
 mod half_simd_reductions;
+mod handed_back;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod handler_lines;
 mod hazard;
@@ -182,12 +184,14 @@ mod managed_settle;
 mod memory;
 mod memory_after_reads;
 mod memoryless;
+mod mesh_commands;
 mod mesh_draw;
 mod mesh_state;
 mod min_lod;
 mod mipmaps;
 mod mismatched_varyings;
 mod moltenvk_semaphores;
+mod moments;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod moves_within_a_buffer;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]

@@ -441,25 +441,29 @@ in its memory.
   `Metrics::recorder_releases` counts the recorders reset so, those of a burst past the 48
   included.
 - An allocation (one of the pool, a texture's own, a parameter ring block, a staging region, the
-  zero source or an execution's preprocess region (Indirect command buffers); an import or an export
-  makes its call once) whose call in its own memory type fails for want of memory (out of device
-  memory; one the host maps, out of host memory too; or the device's `maxMemoryAllocationCount`
-  reached, below) first has the pool free its idle allocations whose work completed, at once,
-  whatever their age, each class's reserve kept and no work waited for, and what textures, surface
-  imports and the parameter ring gave back that the block-maker thread has not taken up. The call
-  frees them itself, on its own thread: on the consumer's thread, inside the consumer's call (a
-  take, a new texture, a `set_bytes`, a draw, a `replace_region`), and the block-maker thread's in
-  its own pass for its own makes; then it waits for the frees of the pool's that another thread had
-  begun to end, of idle memory or of memory given back to the block-maker thread. Where any free of
-  the pool's ended after the first call began (its own pass's, one in flight as it failed, or one
-  that ended between), the call is made once more in the same type (`Metrics::allocation_retries`,
-  and `allocation_retries_made` for those that went); only where that fails too does a Private
+  zero source or an execution's preprocess region (Indirect command buffers), or an import of host
+  memory) whose call in its own memory type fails for want of memory (out of device memory; one the
+  host maps, out of host memory too; or the device's `maxMemoryAllocationCount` reached, below)
+  first has the pool free its idle allocations whose work completed, at once, whatever their age,
+  each class's reserve kept and no work waited for, and what textures, surface imports, the
+  parameter ring and the consumer's imported and exported blocks gave back that no work uses and the
+  block-maker thread has not taken up (an import's `release` is left to that thread). An import and
+  an export free what was given back alone, and nothing idle of the pool's, whose
+  `BlockMappings::unmap` may take a lock their caller holds: one of host memory where its call
+  failed so, one of a dma-buf or a texture handle and an export, whose call is made once, ahead of
+  it, where the device's count of allocations is reached. The call frees them itself, on its own
+  thread: on the consumer's thread, inside the consumer's call (a take, a new texture, a
+  `set_bytes`, a draw, a `replace_region`), and the block-maker thread's in its own pass for its own
+  makes; then it waits for the frees of the pool's that another thread had begun to end, of idle
+  memory or of memory given back to the block-maker thread. Where any free of the pool's ended after
+  the first call began (its own pass's, one in flight as it failed, or one that ended between), the
+  call is made once more in the same type (`Metrics::allocation_retries`, and
+  `allocation_retries_made` for those that went); only where that fails too does a Private
   allocation, a parameter ring block or the zero source, out of device memory, spill (below), and
-  any other fail with the call's error. Where
-  none did, no second call is made. The consumer's call so spends its own thread on those frees,
-  each idle allocation's `BlockMappings::unmap` and `vkFreeMemory`, each free after the submits it
-  waits out as the block-maker thread's do (Known gaps of memory blocks), and only where its
-  allocation already failed.
+  any other fail with the call's error. Where none did, no second call is made. The consumer's call
+  so spends its own thread on those frees, each idle allocation's `BlockMappings::unmap` and
+  `vkFreeMemory`, each free after the submits it waits out as the block-maker thread's do (Known
+  gaps of memory blocks), and only where its allocation already failed.
 - A Private allocation takes the device-local Private type. Where that allocation itself fails
   out of device memory (never a budget poll), it takes the next memory type the resource allows,
   in the device's order: `BlockInfo::device_local` is false for such a block, and
@@ -672,6 +676,30 @@ in its memory.
   (`Error::NoSuchBlock`), and numbers are never reused during the device's life. The device's
   teardown frees every allocation, blocks still claimed included, each after the consumer's
   `BlockMappings::unmap` of it returned; a handle dropped after that does nothing.
+- The block-maker thread frees what was given back (an imported or an exported block's memory, a
+  released texture's own, a surface plane's import) at a moment when no command buffer records and
+  none committed is due to be submitted, as a driver may hold a submission made during a free for
+  the rest of it (Known gaps of memory blocks): right behind a submission in a program that draws
+  without a pause, and at once in one that records nothing. It frees one at a time and asks for the
+  moment again before each. The wait is bounded: a block whose last holder went a second ago, or any
+  while more than 64 MiB or more than 32 pieces wait, is freed at any moment
+  (`Metrics::frees_past_moment` counts them): the blocks first, then the rest, the oldest of each
+  first. The count is bounded as each live import costs every submission host time on Mesa's AMD
+  driver: 32 dma-bufs about 16 µs on a Radeon 780M, and 32 host pointers of 1 MiB each about 105 µs
+  (the table under Imported blocks).
+  **An import's pages so stay pinned, and its `release` waits, for up to a second after the block's
+  last holder went (a handle, a buffer or a command buffer that keeps it).** Where work that may
+  reach past what it keeps runs on past that second, they go as it ends, at any moment.
+  `Device::free_given_back()` ends the wait: from any thread, it frees what was given back and no
+  work uses, runs the releases on that thread, and waits for no GPU work. The device's drop and
+  `Device::quiesce` do too, and so does an allocation that fails for want of memory or meets the
+  device's count of allocations (above). What waits stays in the gauges of live memory
+  (`texture_own_bytes`, `import_bytes`, `host_bytes`, `blocks`) until its free, and
+  `Gauges::unfreed_bytes` is that part of them. The rule is one on every device and for every kind
+  of handle: the free of a host pointer costs by the byte on NVIDIA's driver (a median 0.5 ms for
+  1 MiB and 1.9 ms for 4 MiB on an RTX 2080), a dma-buf's of 4 MiB 0.26 ms there, and on a Radeon
+  RX 7900 XTX both take under 0.2 ms up to 64 MiB, so where a free is cheap the rule changes when it
+  happens and nothing else.
 - `Device::new_buffer(block, offset, length, zero_from)` makes a `Buffer`: a view of the range,
   with no Vulkan object of its own. Its `gpu_address` is the block's address plus the offset, and
   its `contents` the block's mapping plus the offset, or `None` in a Private block. `zero_from`
@@ -2446,7 +2474,12 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
   | | 256 MiB | 51 ms on the 3090, 58 ms on the 2080 | 93 ms at the median, up to 207 ms on the 3090 and 242 ms on the 2080 |
 
   A free of a host-pointer import (`Device::import_host_memory`) took a median 0.65 to 0.77 ms and
-  up to about 22 ms on the RTX 3090, a median 1.9 to 2.9 ms from 4 MiB up.
+  up to about 22 ms on the RTX 3090, a median 1.9 to 2.9 ms from 4 MiB up. On an RTX 2080
+  (620.85.02) it took a median 0.49 ms for 1 MiB, 1.9 ms for 4 MiB, 7.8 ms for 16 MiB and 36 ms for
+  64 MiB, and a submit made meanwhile as long. Such a free waits for a moment behind a submit
+  (Memory blocks and buffers), so it still holds a submit where the program's next one comes sooner
+  than the free ends, as one of 64 MiB in a drawing program does, or where a command buffer always
+  records.
 
   A free of Shared memory costs by the byte on an RTX 2080 in a Thunderbolt enclosure (620.85.02).
   In one consumer's sessions with a game it took a median 0.4 ms for 0.5 MiB, 1.9 ms for 4.5 MiB,
@@ -2483,7 +2516,10 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
 
   `Metrics::allocations_freed` counts the frees, `Metrics::submissions_during_frees` the submit
   calls that met one of the block-maker thread's, or one of an allocation's own pass, and
-  `Metrics::submit_call_nanos_during_frees` their time; `Metrics::maker_memory_calls` counts the
+  `Metrics::submit_call_nanos_during_frees` their time and
+  `Metrics::submit_call_during_frees_max_nanos` the longest; `Metrics::frees_past_moment` counts the
+  frees of memory given back made at no moment clear of a submit, and
+  `Metrics::maker_memory_calls` counts the
   thread's calls, `maker_yields` the ones after which it waited, and `maker_yield_nanos` the time.
 - On AMD cards under Linux (RADV, Mesa 26.3.2, Linux 7.3.8) a submit waits while the kernel moves
   pages together for an allocation of Shared memory. The kernel driver asks for a buffer's host
@@ -4241,16 +4277,19 @@ same colour with the larger mantissas.
   (one Vulkan copy region takes no row stride below its width). The words Metal's own copies move
   outside the region are not emulated (docs/API.md, accepted differences).
 - A texture buffer made with a swizzle, or a view of one made with one, whose swizzle changes its
-  format's read is `Gap::TextureBufferSwizzle`, which names the swizzle: Metal applies a texture
-  buffer's swizzle to every read, past its width included, a view's in place of its parent's, and
-  neither a buffer view nor a `gpuResourceID` carries one. A swizzle that leaves the read
-  unchanged is built on both, as the texture buffer's own read: each channel from itself, or from
-  a source that reads the same constant where the format lacks the channel
-  (`metal::format::swizzle_reads_unchanged`; for `R32Sint`, red from red, green and blue each
-  from zero, green or blue, alpha from one or alpha; for a format of four channels, the identity
-  alone). A swizzle that changes the read would take the shader's texture-buffer read applying
-  it, carried in the resource ID's word, at every such read on every device, or a second shader
-  form; neither is built.
+  format's read is read through it at a texture slot and through a handle (an argument buffer's
+  texture, a resource ID): a buffer view maps no swizzle and a `gpuResourceID` carries none, so the
+  function looks the swizzle up by the ID's index in a table of the device
+  (`LoweringInputs::texel_swizzles`), 256 KiB made with the first such texture buffer. A draw or
+  dispatch runs that content of its function, made at the first such call, where it binds such a
+  texture buffer, and, where the function may read a texture buffer through a handle, while one lives
+  on the device, whichever program made it: each read of a texture buffer there costs a load of four
+  bytes and the choice of its channels, and with no such texture buffer nothing. Such a read of a
+  texture buffer made behind the call that reads it, whose ID the program writes afterwards, applies
+  no swizzle. A function the consumer compiled without the input is not lowered again: it is
+  `Gap::TextureBufferSwizzle` in those calls. A swizzle that leaves the
+  read unchanged asks nothing of a function (`metal::format::swizzle_reads_unchanged`): each channel
+  from itself, or from a source that reads the same constant where the format lacks the channel.
 - A view of a texture buffer (`newTextureViewWithPixelFormat:` and its kin) as a texture buffer is
   a second texture buffer over the same bytes, in the form the view's format takes, with its own
   buffer view and index and nothing copied, whatever the texture buffer's usage: Metal makes one
@@ -6005,8 +6044,10 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   device's limit holds every one so rounded, and else none is; 0 stays 0. A program may set a
   threadgroup memory length a little below what its kernel reaches. AMD's GFX7 to GFX12 hand the
   memory out in steps of 512 bytes (LLVM 23.1.5, `LDS_SIZE`), so there the kernel reaches the rest
-  of the step, where past the length it would meet the sink here. The rounding changes no refusal
-  and no answer: the limit above counts the lengths rounded to 16. A length whose step passes the limit
+  of the step, where past the length it would meet the sink here. The rounding changes no refusal,
+  as the limit above counts the lengths rounded to 16, and no answer of an access inside its
+  argument's length; one past it, which Metal leaves undefined, may stay in the rest of the step here.
+  A length whose step passes the limit
   runs at its own bytes, and a function's own threadgroup variables are not rounded, as no call sets
   their sizes. Tests: `tests::threadgroup_step`.
 - A threadgroup access whose index the translation does not prove in range at the dispatch's
@@ -10592,7 +10633,9 @@ patch draws (`MTLIndirectCommandTypeDrawPatches`) and indexed patch draws
 draw with the executing encoder's pipeline state (`inheritPipelineState`) or each with its own, and
 either bind their own vertex and fragment buffers, at most 31 of each stage, or draw with the
 encoder's (`inheritBuffers`). It builds the dispatches a kernel or the CPU encodes in a buffer of
-dispatches alone, too, in one form on every device (Dispatches, below). What a draw writes into the commands, an execution in a later encoder
+dispatches alone, too, in one form on every device (Dispatches, below), and the mesh draws the CPU
+encodes in a buffer of mesh draws alone, in one form on every device with the mesh stages (Mesh draw
+commands, below). What a draw writes into the commands, an execution in a later encoder
 of its command buffer reads: a render pass's end orders its writes before every later command.
 
 - The floor enables the two extensions where the device reports both features, the Vulkan index
@@ -10937,6 +10980,38 @@ of the record's address, on every device: no extension, and no kernel beside the
   RTX 5080 Laptop and 552 us on an Iris Xe, where 1,000 direct dispatches of it take 32, 59 and 413 us
   (medians of 41, a standalone program of the two forms' Vulkan calls).
 
+### Mesh draw commands
+
+A buffer whose `commandTypes` are `MTLIndirectCommandTypeDrawMeshThreadgroups`,
+`MTLIndirectCommandTypeDrawMeshThreads` or both holds mesh draws, which the CPU encodes through
+`IndirectCommandBuffer::indirect_render_command`, or a function through `render_command`, and a
+render encoder executes, on every device with the mesh stages (`VK_EXT_mesh_shader`), whichever form its other draws take.
+
+- A command's record is `metal2vulkan::pipeline::IndirectMeshLayout`: behind the header a buffer of
+  draws has, the object and the mesh function's threadgroup sizes, a word a buffer slot of the
+  object, the mesh and the fragment function, and the draw's group counts, for a state with an object
+  function and for one without (872 bytes at most, and 8 a command past the last one).
+- A mesh render pipeline state made with `supportIndirectCommandBuffers` has one set of functions,
+  which read their buffers' addresses and threadgroup sizes in a record. An encoder's own draw of the
+  state writes them such a record into the command buffer's ring, 76 bytes a draw, where a state
+  made without the flag takes the counts alone there, 12 bytes, and the sizes as push bytes.
+- An execution draws each command as a draw of its own, in the commands' order: a push of its
+  record's address, then one `vkCmdDrawMeshTasksIndirectEXT` of the counts in the record. So a
+  command's fragments are ordered after the earlier commands', and nothing else is, as Metal's: a
+  command with a barrier (`IndirectRenderCommand::set_barrier`) is drawn after the encoder's
+  `memory_barrier`.
+- The state, the threads per threadgroup and the object threadgroup memory lengths lie beside the
+  records, on the CPU, by command, as a draw's state does, and are checked at an execution, once for
+  each run of neighbours alike in them (`indirect_state_runs`), as a direct draw's are.
+- A function's draw writes the record the CPU's does, whichever commands the buffer holds of the
+  CPU's: its draw, its threads per threadgroup and its object, mesh and fragment buffers. What an
+  execution asks of the state goes to each buffer of mesh draws its encoder declares written
+  (`useResource:usage:`), as a kernel's dispatches do: the threadgroup sizes the function names, each
+  checked as a direct draw's is, and its object threadgroup memory lengths, of which every command
+  takes the longest of each index.
+- Over a range a buffer holds, the range kernel of the dispatches (above) writes each command's
+  counts ahead of the draws, which read those: the rendering ends once for it.
+
 ### Known gaps of indirect command buffers
 
 - A device that lists `VK_EXT_device_generated_commands` and `VK_KHR_maintenance5` and falls short of
@@ -11013,6 +11088,15 @@ of the record's address, on every device: no extension, and no kernel beside the
   more past that buffer reads past its zeros, and a write through it lands in them.
 - A state made with `supportIndirectCommandBuffers` pays one 8-byte load a vertex on its direct
   draws too: its vertex function reads the execution range.
+- A mesh render pipeline state made with `supportIndirectCommandBuffers` pays CPU work on an
+  encoder's own draws too, each of which writes a record (Mesh draw commands, above): 3,492
+  user-space instructions a draw against 3,352 without an object function, and 3,996 against 3,802
+  with one (4.1 and 5.1% more); from an indirect buffer 3,560 against 3,379, and 4,102 against
+  3,865 (5.4 and 6.1%). What it buys is one set of functions and one pipeline for the state's draws
+  and commands, compiled once. A state made without the flag pays 12 instructions a mesh draw for
+  there being a second kind of state (3,364 against 3,352, 0.4%). An execution takes 3,370 a
+  command without an object function and 3,754 with one, the command's own encoding not counted. (A
+  release build on a Radeon 780M, medians of 18 runs, against a build without mesh draw commands.)
 - An execution over a range a buffer holds takes a preprocess region for the buffer's whole
   capacity, whatever the range, held until the command buffer completes: 17 tokens take about 592
   bytes a command on NVIDIA's driver (an RTX 2080) and 776 on RADV (a Radeon 780M), at 1,024
@@ -11099,11 +11183,15 @@ of the record's address, on every device: no extension, and no kernel beside the
   GPU reaches them. Two command
   buffers of which one copies commands and the other executes the copies are taken to run in the
   order they were encoded in.
-- A function that copies render commands (`render_command::copy_command`) is refused at its dispatch
-  or draw while an indirect command buffer lives on the device whose commands set their own state, or
-  that ever held one of a barrier or, by the CPU or by a function, of another primitive type than
-  triangles (`IndirectCommandsKind::CommandCopies`), whichever buffers it copies between: those are the
-  CPU's, and which command it copies only the GPU reads.
+- A function that copies render commands (`render_command::copy_command`) leaves out what no record
+  holds of them: the pipeline state, the primitive type and the barrier the CPU set. The runtime takes
+  those from the buffers the function's encoder declares (`useResource:usage:`): the ones it declares
+  written may then hold any command of the ones it declares. Copies of commands of several pipeline
+  states between them, the ones copied over included, are refused where they are executed or copied out
+  (`IndirectCommandsKind::CommandCopies`), as are copies of an indexed strip; where one of the commands
+  has a barrier, every command that may be a copy waits for the ones before it. An encoder that declares
+  no buffer of draws written is refused the function (`UndeclaredCommands`) while an indirect command
+  buffer lives on the device whose commands hold any of these.
 - A function's `draw_indexed_primitives` of a strip, or of a primitive type it finds as it runs, is
   the translator's refusal (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`). A strip
   restarts at the all-ones index of its index type, which the drivers here take from the last
@@ -11183,9 +11271,11 @@ of the record's address, on every device: no extension, and no kernel beside the
 - A device that offers neither generated commands nor both features of the draws over the records
   refuses an indirect command buffer (`Gap::IndirectCommandBuffers`,
   `IndirectCommandsKind::Extension`).
-- Refused by `Gap::IndirectCommandBuffers`, naming its `IndirectCommandsKind`: command types other
-  than the four draws or the two dispatches, a draw beside a dispatch, or none (`CommandTypes`,
-  which names the descriptor's types), patch draws of
+- Refused by `Gap::IndirectCommandBuffers`, naming its `IndirectCommandsKind`: no command type,
+  or dispatches beside any other type, which Metal's header forbids (`CommandTypes`, which names the
+  descriptor's types), draws and mesh draws in one buffer, which Metal takes (`DrawsAndMeshDraws`:
+  the commands of a buffer have one record layout, and draws and mesh draws have each their own),
+  mesh draws on a device without the mesh stages (`MeshStages`), patch draws of
   either kind on a device
   whose `supportedIndirectCommandsShaderStages` lacks the tessellation control or evaluation stage,
   or, as draws over the records, on KosmicKrisp, by the driver-bug row
@@ -11265,12 +11355,19 @@ of the record's address, on every device: no extension, and no kernel beside the
   ran on Metal can hold such a state.
 - A function's `set_vertex_buffer` with an attribute stride other than the pipeline's own is the
   translator's refusal.
-- Mesh draw commands (`MTLIndirectCommandTypeDrawMeshThreadgroups` and
-  `MTLIndirectCommandTypeDrawMeshThreads`, alone or beside other types) are refused as
-  `CommandTypes`. They need a record of their own (each draw's group counts, threadgroup sizes,
-  object threadgroup memory and the buffers of three stages), object and mesh functions that read
-  their buffers from it, and an execution that draws the records
-  (`vkCmdDrawMeshTasksIndirectEXT`).
+- An encoder whose functions copy render commands (`render_command::copy_command`) and that declares
+  a buffer of mesh draws written (`useResource:usage:`) is refused as `CommandCopies`: no record holds
+  a mesh draw's object threadgroup memory, nor its own pipeline state.
+- An execution of mesh draws a function may have encoded is refused as `EncodedSizes` where the
+  function finds a threadgroup size as it runs and the device's mesh stages run fewer threads than
+  Metal's largest, or finds a length of the object threadgroup memory its state takes.
+- A mesh draw command whose object threadgroups are more than one draw of the device launches
+  (`maxTaskWorkGroupCount`, `maxTaskWorkGroupTotalCount`) is refused at its execution
+  (`Limit::ObjectThreadgroups`), where an encoder's own draw runs them in pieces: its counts lie in
+  its record, which one draw reads. A function's counts the runtime does not read: Vulkan leaves such
+  a draw of one undefined.
+- A mesh render pipeline state made with `supportIndirectCommandBuffers` of a function the consumer
+  compiled draws no command (`UnflaggedState`): such a function reads no record.
 
 ## Presenting
 

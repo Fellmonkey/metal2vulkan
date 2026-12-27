@@ -17,6 +17,7 @@ use crate::hazard::{HeapIds, Ids};
 use crate::import::Imports;
 use crate::indirect::Form;
 use crate::instance::{Instance, PhysicalDevice};
+use crate::kept::AddressHasher;
 use crate::kernel_map::KernelMap;
 use crate::made::Made;
 use crate::memory::{self, BlockId, BlockMappings, Memory, MemoryClass, Pool};
@@ -39,6 +40,7 @@ use metal2vulkan::metal::{ArgumentBuffersTier, ReadWriteTextureTier, TriangleFil
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, CString};
+use std::hash::BuildHasherDefault;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -384,11 +386,13 @@ pub(crate) struct Core {
     pub(crate) exports: Exports,
     /// The blocks the consumer holds handles of, by number ([`Block`]): each claim goes once its
     /// last handle drops, or at teardown.
-    pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>>>,
+    pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>, BuildHasherDefault<AddressHasher>>>,
     /// The blocks textures are placed in.
     pub(crate) places: Places,
     /// The zero source, once the block-maker thread made it ([`crate::fill::zeros`]).
     pub(crate) zero_source: Made<OwnBuffer>,
+    /// The texture buffers' swizzle table, once one that reads through a swizzle is made.
+    pub(crate) texel_swizzles: crate::texel_swizzles::Table,
     pub(crate) recorders: Recorders,
     pub(crate) work: Work,
     pub(crate) done: Done,
@@ -1109,9 +1113,10 @@ impl Device {
             settle: crate::settle::Settle::default(),
             turns: crate::turns::Turns::default(),
             exports,
-            claims: Mutex::new(HashMap::new()),
+            claims: Mutex::default(),
             places: Places::new(),
             zero_source: Made::default(),
+            texel_swizzles: Made::default(),
             recorders: Recorders::new(family),
             work,
             done,
@@ -1778,6 +1783,31 @@ impl Device {
         }
         drop(block);
         Ok(())
+    }
+
+    /// No Metal counterpart: frees now, on the calling thread, what the consumer gave back and no
+    /// work uses any longer, without waiting for the GPU: imported and exported blocks, each
+    /// import's `release` run right after its free, and the memory of released textures. Answers
+    /// how many allocations it freed.
+    ///
+    /// The runtime frees them by itself: one at a time, at a moment when no command buffer records
+    /// and none committed is due to be submitted, as a driver may hold a submission made during a
+    /// free for the rest of it, and at any time from one second after its last holder went (a
+    /// handle, a buffer, or a command buffer that keeps it). This call is for a consumer that needs
+    /// the pages, their mappings or the allocations' places at once.
+    ///
+    /// What work in flight may still use stays, for the runtime to free as that work completes. A
+    /// free another thread was in the middle of has ended too as this returns, though not
+    /// necessarily that import's `release`, which runs on the thread that freed it. From any
+    /// thread, a handler's and a listener's among them, that holds no lock a `release` takes; not
+    /// from a `release` itself, which makes no call into the runtime. After [`Device::quiesce`],
+    /// which freed them, it frees nothing and answers 0.
+    pub fn free_given_back(&self) -> usize {
+        let core = self.core();
+        match core.closed() {
+            true => 0,
+            false => memory::free_given_back_now(core),
+        }
     }
 
     /// The core, for the objects made from the device.
@@ -2752,9 +2782,10 @@ impl Drop for Core {
         unsafe { self.own.destroy(self) };
         // SAFETY: the device is idle; nothing reads the ring.
         let ring_blocks = unsafe { self.ring.destroy(&self.device) };
-        let zero_source = self.zero_source.take();
+        let owned = [self.zero_source.take(), self.texel_swizzles.take()];
+        let owned = owned.into_iter().flatten();
         // SAFETY: the device is idle, and nothing made from it is left but these objects.
-        let zero_source = unsafe {
+        let owned = unsafe {
             self.device.destroy_pipeline_layout(self.layout, None);
             for layout in [self.planes_layout, self.inputs_layout]
                 .into_iter()
@@ -2764,21 +2795,15 @@ impl Drop for Core {
             }
             self.arrays.destroy(&self.device, &self.counters);
             self.done.destroy(&self.device);
-            let zero_source = match zero_source {
-                Some(own) => {
-                    own.destroy(&self.device);
-                    true
-                }
-                None => false,
-            };
+            let owned = owned.map(|own| own.destroy(&self.device)).count();
             self.device.destroy_device(None);
-            zero_source
+            owned
         };
-        // The ring's and the zero source's gauges fall last, once the `VkDevice` is destroyed:
+        // The ring's, the zero source's and the swizzle table's gauges fall last, once the `VkDevice` is destroyed:
         // where the block-maker thread made them, every gauge reads zero only when the teardown
         // has made its last Vulkan call, so a consumer whose last handle dropped in a handler can
         // wait for that before it exits.
-        for _ in 0..ring_blocks + usize::from(zero_source) {
+        for _ in 0..ring_blocks + owned {
             self.counters.fall(Gauge::Blocks);
         }
         self.counters.fall_by(Gauge::RingBlocks, ring_blocks as u64);

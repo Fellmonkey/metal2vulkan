@@ -128,8 +128,8 @@ use metal2vulkan::metal::{
     TessellationControlPointIndexType, TriangleFillMode, Winding,
 };
 use metal2vulkan::pipeline::{
-    in_place_word, ConvertedPlanes, OwnKernel, PrecisionNote, Stage, XrSrgbState, YCbCrDraw,
-    YCbCrStoreBlock, INPUT_ATTACHMENT_SET, IN_PLACE, IN_PLACE_COLORS,
+    in_place_word, ConvertedPlanes, IndirectMeshLayout, OwnKernel, PrecisionNote, Stage,
+    XrSrgbState, YCbCrDraw, YCbCrStoreBlock, INPUT_ATTACHMENT_SET, IN_PLACE, IN_PLACE_COLORS,
 };
 use std::cell::OnceCell;
 use std::ops::Range;
@@ -378,14 +378,20 @@ struct Facts {
     host: bool,
     /// The nil buffer's address where a buffer argument the draw reaches is bound to nothing
     /// (`Ring::nil`), else 0, the zero range's where the draw checks a load (`Ring::zero`), else
-    /// 0, and the whole execution range's where the vertex function reads an execution range
-    /// (`Ring::whole`), else 0.
-    nil: (u64, u64, u64),
+    /// 0, the whole execution range's where the vertex function reads an execution range
+    /// (`Ring::whole`), else 0, and the texture buffers' swizzle table's where the draw looks one up
+    /// (`crate::texel_swizzles`), else 0.
+    nil: Owns,
     /// The number (`Building::number`) of the last command whose heap placements, of what the
     /// encoder binds and declares, were looked at (`crate::alias`), where none of them asks more of
     /// a draw: a placement that begins to take part later asks nothing of a read of what was there
     /// before it. None where a binding or a declaration changed since.
     placed: Option<u64>,
+    /// Where the segment's textures over buffers in images of their own stood
+    /// (`Building::overs_turn`) as a draw looked at those the encoder binds and declares, and owed
+    /// no copy: while they stand there, another of the same resources owes none. None where a
+    /// binding or a declaration that may owe one changed since.
+    apart: Option<(usize, u64)>,
 }
 
 /// The room of the lists an encoder's draws fill, its [`Facts::vertex`] and its push bytes, which
@@ -429,7 +435,8 @@ impl Facts {
                 "a texture at slot {slot} not marked as one a draw asks more of"
             );
         }
-        self.placed = None;
+        (self.placed, self.apart) = (None, None);
+        let mut managed = declared.all.managed;
         self.vertex.clear();
         for &DrawBinding {
             binding,
@@ -441,6 +448,7 @@ impl Facts {
         {
             let (buffer, offset) = match tables[VERTEX].buffers.get(index as usize) {
                 Some(Bound::Buffer { buffer, offset, .. }) => {
+                    managed |= buffer.held().1.is_some();
                     vertex_range(index, buffer, (*offset, mask))?
                 }
                 Some(Bound::Bytes(placed, ..)) => (placed.buffer, placed.offset),
@@ -456,69 +464,9 @@ impl Facts {
             };
             self.vertex.push((binding, buffer, offset, stride));
         }
-        for &(table, slot) in &draws.storage_reads {
-            let texture = tables[table].texture(slot);
-            // One whose swizzle the content applies.
-            if let Some(texture) = texture.filter(|_| !aliases.swizzles(table, slot)) {
-                check_read_write(slot, texture)?;
-            }
-        }
-        // Each texture the functions' slots reach, of the usage their access there asks.
         let odd = tables.iter().any(|table| table.odd != 0);
-        let every = odd || !draws.stored.is_empty();
-        let usages: &[_] = if every { &draws.usages } else { &[] };
-        for &(table, slot, asked) in usages {
-            // A plain texture has the usage a read asks.
-            if asked == crate::TextureUsage::SHADER_READ && !tables[table].is_odd(slot) {
-                continue;
-            }
-            if let Some(texture) = tables[table].texture(slot) {
-                let stage = match table {
-                    VERTEX => Stage::Vertex,
-                    OBJECT => Stage::Object,
-                    MESH => Stage::Mesh,
-                    _ => Stage::Fragment,
-                };
-                check_usage(stage, slot, asked, texture)?;
-            }
-        }
-        // A bicubic sample's texture, of a format the filter's treatment is known for; a content
-        // with no bicubic slot has none to look at.
-        for &(table, slot) in &draws.bicubic {
-            if let Some(texture) = tables[table].texture(slot) {
-                check_bicubic(slot, texture)?;
-            }
-        }
-        for &(table, slot, access) in &draws.stored {
-            // A storage alias's view the content declares the slot as.
-            if aliases.holds(table, slot) {
-                continue;
-            }
-            let read = draws.storage_reads.contains(&(table, slot));
-            let stored = access != Access::Read || read;
-            // Its format's own answers, for the writes and reads declared without a format.
-            let formatless = draws.formatless.contains(&(table, slot));
-            let unstored = match tables[table].texture(slot) {
-                Some(texture) if stored && (read || !texture.discards_writes()) => {
-                    texture.storage_gap(formatless && access.writes(), formatless && read)
-                }
-                _ => None,
-            };
-            if let Some(gap) = unstored {
-                return Err(gap.refused(Some(slot)));
-            }
-        }
-        // A texture declared written with no storage element, which a function may reach through
-        // its storage image beyond its slots.
-        if let (true, Some(gap)) = (draws.unbound_storage, declared.all.unstored_write) {
-            return Err(gap.refused(None));
-        }
-        // The run of level elements of each texture a function writes or reads at a level other
-        // than the constant 0, which its push names.
-        for &(table, slot) in &draws.levels {
-            if let Some(texture) = tables[table].texture(slot) {
-                texture.hold_levels()?;
-            }
+        if odd || draws.asks_textures {
+            check_textures(draws, tables, declared, aliases, odd)?;
         }
         self.attachments = !draws.fetched.is_empty()
             || !draws.in_place_colors.is_empty()
@@ -529,29 +477,117 @@ impl Facts {
                         pass.targets().any(|t| bytes.meet(&t.texture))
                     })
                 });
-        self.managed = declared.all.managed
-            || (draws.bindings.iter()).any(|&DrawBinding { index, .. }| {
-                (tables[VERTEX].buffer(index)).is_some_and(|buffer| buffer.held().1.is_some())
-            });
         self.images = declared.all.images;
         self.turn = None;
         self.host = draws.writes_unbound || declared.all.host_write;
+        for &(table, slot, access) in &draws.buffers {
+            if let Some(buffer) = tables[table].buffer(slot) {
+                managed |= buffer.held().1.is_some();
+                self.host |= access.writes() && buffer.is_shared();
+            }
+        }
+        self.managed = managed;
         // Of the textures, those written and those that may lie over a buffer.
-        let written = (draws.stored.iter().copied()).filter(|(.., access)| access.writes());
-        let mut look = |(through, access): (Through<'_>, Access)| {
-            self.managed |= over::is_managed(through, access);
-            self.images |= over::managed_image(through);
-            self.host |= access.writes() && over::is_shared(through);
+        let mut look = |texture, access| {
+            self.managed |= over::is_managed(Through::Texture(texture), access);
+            self.images |= over::managed_image(Through::Texture(texture));
+            self.host |= access.writes() && over::is_shared(Through::Texture(texture));
         };
-        through(draws, tables, written).for_each(&mut look);
+        for &(table, slot, access) in &draws.stored {
+            if let Some(texture) = tables[table].texture(slot).filter(|_| access.writes()) {
+                look(texture, access);
+            }
+        }
         if odd {
-            let textures = odd_slots(draws, tables).filter_map(|(table, slot, access)| {
-                Some((Through::Texture(tables[table].texture(slot)?), access))
-            });
-            textures.for_each(look);
+            for (table, slot, access) in odd_slots(draws, tables) {
+                if let Some(texture) = tables[table].texture(slot) {
+                    look(texture, access);
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// What the textures bound in `tables` may refuse a draw of `draws`, and the level elements it
+/// holds: of a content that writes a texture, reads one as storage, samples one through a bicubic
+/// filter or names one's levels ([`Draws::asks_textures`]), or, where `odd`, with a texture bound
+/// that may ask more than its ID.
+///
+/// Err: as [`Facts::find`].
+// Out of line: nearly no draw calls it.
+#[inline(never)]
+fn check_textures(
+    draws: &Draws,
+    tables: &[Tables; TABLES],
+    declared: &Declarations,
+    aliases: &Aliases,
+    odd: bool,
+) -> Result<(), Error> {
+    for &(table, slot) in &draws.storage_reads {
+        let texture = tables[table].texture(slot);
+        // One whose swizzle the content applies.
+        if let Some(texture) = texture.filter(|_| !aliases.swizzles(table, slot)) {
+            check_read_write(slot, texture)?;
+        }
+    }
+    // Each texture the functions' slots reach, of the usage their access there asks.
+    let every = odd || !draws.stored.is_empty();
+    let usages: &[_] = if every { &draws.usages } else { &[] };
+    for &(table, slot, asked) in usages {
+        // A plain texture has the usage a read asks.
+        if asked == crate::TextureUsage::SHADER_READ && !tables[table].is_odd(slot) {
+            continue;
+        }
+        if let Some(texture) = tables[table].texture(slot) {
+            let stage = match table {
+                VERTEX => Stage::Vertex,
+                OBJECT => Stage::Object,
+                MESH => Stage::Mesh,
+                _ => Stage::Fragment,
+            };
+            check_usage(stage, slot, asked, texture)?;
+        }
+    }
+    // A bicubic sample's texture, of a format the filter's treatment is known for; a content
+    // with no bicubic slot has none to look at.
+    for &(table, slot) in &draws.bicubic {
+        if let Some(texture) = tables[table].texture(slot) {
+            check_bicubic(slot, texture)?;
+        }
+    }
+    for &(table, slot, access) in &draws.stored {
+        // A storage alias's view the content declares the slot as.
+        if aliases.holds(table, slot) {
+            continue;
+        }
+        let read = draws.storage_reads.contains(&(table, slot));
+        let stored = access != Access::Read || read;
+        // Its format's own answers, for the writes and reads declared without a format.
+        let formatless = draws.formatless.contains(&(table, slot));
+        let unstored = match tables[table].texture(slot) {
+            Some(texture) if stored && (read || !texture.discards_writes()) => {
+                texture.storage_gap(formatless && access.writes(), formatless && read)
+            }
+            _ => None,
+        };
+        if let Some(gap) = unstored {
+            return Err(gap.refused(Some(slot)));
+        }
+    }
+    // A texture declared written with no storage element, which a function may reach through
+    // its storage image beyond its slots.
+    if let (true, Some(gap)) = (draws.unbound_storage, declared.all.unstored_write) {
+        return Err(gap.refused(None));
+    }
+    // The run of level elements of each texture a function writes or reads at a level other
+    // than the constant 0, which its push names.
+    for &(table, slot) in &draws.levels {
+        if let Some(texture) = tables[table].texture(slot) {
+            texture.hold_levels()?;
+        }
+    }
+    Ok(())
 }
 
 /// What a draw reads of its pass's attachments through textures
@@ -725,16 +761,19 @@ fn update_offset(bound: &mut u64, offset: u64, dirty: &mut u32, slot: usize) {
 }
 
 /// The slots of `draws` whose textures of `tables` a draw may have to ask more of than their IDs
-/// ([`Tables::odd`]).
+/// ([`Tables::odd`]), one that it reads as storage through a swizzle among them.
 fn odd_slots<'a>(
     draws: &'a Draws,
     tables: &'a [Tables; TABLES],
 ) -> impl Iterator<Item = (usize, u32, Access)> + Clone + 'a {
-    let slots: &[(usize, u32, Access)] = match tables.iter().any(|table| table.odd != 0) {
-        true => &draws.textures,
-        false => &[],
-    };
-    (slots.iter().copied()).filter(|&(table, slot, _)| tables[table].is_odd(slot))
+    let reads = &draws.storage_reads;
+    let any = !reads.is_empty() || tables.iter().any(|table| table.odd != 0);
+    let slots: &[(usize, u32, Access)] = if any { &draws.textures } else { &[] };
+    (slots.iter().copied()).filter(move |&(table, slot, _)| {
+        tables[table].is_odd(slot)
+            || reads.contains(&(table, slot))
+                && (tables[table].texture(slot)).is_some_and(|t| t.storage_swizzle().is_some())
+    })
 }
 
 /// What a draw of `draws` with `tables` bound reaches through its buffer slots and the texture slots
@@ -771,12 +810,18 @@ fn taken_pipeline(
     if let Some((_, pipeline)) = last.pipeline.filter(|&(of, _)| of == taken && !apart) {
         return Ok(pipeline);
     }
-    let (topology, words, own_inputs) = taken;
-    let made = compiled.pipeline(topology, raster, words, own_inputs)?;
-    last.pipeline = (!apart).then_some((taken, made));
     // The content's pipelines of one class and raster state, the words twin's among them, all take
     // the line width as dynamic state or none does.
-    last.line_width = compiled.takes_line_width(topology, raster);
+    let (made, line_width) = match compiled.main_made(taken, raster) {
+        Some(made) => (made, false),
+        None => {
+            let (topology, words, own_inputs) = taken;
+            let made = compiled.pipeline(topology, raster, words, own_inputs)?;
+            (made, compiled.takes_line_width(topology, raster))
+        }
+    };
+    last.pipeline = (!apart).then_some((taken, made));
+    last.line_width = line_width;
     Ok(made)
 }
 
@@ -996,7 +1041,7 @@ unsafe fn launch(
                     false => device.cmd_draw_indirect(command, reached, at, 1, stride),
                 }
             }
-            Call::Commands { .. } | Call::Mesh(..) => {}
+            Call::Commands { .. } | Call::Mesh(..) | Call::MeshCommand(_) => {}
         }
     }
 }
@@ -1087,6 +1132,15 @@ fn slots<'a>(
         .chain(declared::overs(declared, buffers, (written, storage)))
 }
 
+/// What a draw of `draws`, or an execution of `commands`, reaches of memory outside its resources.
+fn outside(draws: &Draws, commands: bool) -> Outside {
+    match draws.reads_unbound {
+        _ if draws.writes_unbound || commands => Outside::Anything,
+        true => Outside::DrawReads,
+        false => Outside::Nothing,
+    }
+}
+
 /// What a draw draws.
 #[derive(Clone, Copy)]
 enum Call<'a> {
@@ -1137,6 +1191,8 @@ enum Call<'a> {
     /// A mesh draw of a mesh render pipeline state (`crate::mesh_draw`), with an indirect draw's
     /// arguments, Metal's `MTLDispatchThreadgroupsIndirectArguments`, at an offset into a buffer.
     Mesh(MeshCall, Option<(&'a Buffer, u64)>),
+    /// One command of an indirect command buffer of mesh draws.
+    MeshCommand(&'a MeshCommand<'a>),
 }
 
 /// One command of a run whose commands read a colour that the device does not order among them, so
@@ -1235,6 +1291,8 @@ impl<'a> Call<'a> {
     /// in a buffer, an execution of an indirect command buffer's commands and a mesh draw, and for a
     /// draw of patches in more than one instance: KosmicKrisp (Mesa 26.3.1) runs patches of an
     /// indirect one's later instances on an earlier one's control points, and a direct one right.
+    // Inlined: as `taken_pipeline`.
+    #[inline(always)]
     fn stated(self, [instances, base]: [u32; 2]) -> Option<Stated> {
         match self {
             Call::Direct {
@@ -1254,7 +1312,8 @@ impl<'a> Call<'a> {
             Call::Patches { .. }
             | Call::Indirect { .. }
             | Call::Commands { .. }
-            | Call::Mesh(..) => None,
+            | Call::Mesh(..)
+            | Call::MeshCommand(_) => None,
         }
     }
 }
@@ -2806,7 +2865,8 @@ impl RenderCommandEncoder {
         let mut extended = base.extended();
         let mut chroma = Chroma::default();
         let (mut srgb, mut srgb_planes) = (false, false);
-        for (table, slot, _) in odd_slots(draws, &self.tables) {
+        let odd = odd_slots(draws, &self.tables);
+        for (table, slot, _) in odd.clone() {
             let Some(t) = self.tables[table].texture(slot) else {
                 continue;
             };
@@ -2840,9 +2900,8 @@ impl RenderCommandEncoder {
                 }
             }
         }
-        let (reads, writes) = (draws.handle_float_images, draws.handle_float_writes);
         let aliased = self.declared.all.alias_write.is_some();
-        let reached = Kinds::reached(&self.core.counters, reads, writes, aliased);
+        let reached = Kinds::reached(&self.core.counters, draws.through_handles(), aliased);
         chroma.kinds = match srgb {
             true => reached.sampled(self.xr_srgb_states(chroma)),
             false => reached,
@@ -2865,13 +2924,16 @@ impl RenderCommandEncoder {
             if let (true, Some(gap)) = (reached.aliased(), self.declared.all.alias_write) {
                 return Err(gap.refused(None));
             }
+            if reached.has_texels() && !base.lowers_every_swizzle() {
+                return Err(crate::texture::unswizzled(None));
+            }
         }
         // The texture slots a function the runtime lowers writes, or reads as storage, that are
         // bound to a texture written through its storage alias, which the content declares as
         // the alias, or read as storage and swizzled, whose swizzle the content applies; a function
         // the consumer compiled is refused such a slot (`Facts::find`).
         let mut aliases = Aliases::default();
-        for (table, slot, access) in odd_slots(draws, &self.tables) {
+        for (table, slot, access) in odd {
             let read = draws.storage_reads.contains(&(table, slot));
             let stored = access.writes() || read;
             let Some(texture) = self.tables[table].texture(slot) else {
@@ -2903,6 +2965,12 @@ impl RenderCommandEncoder {
                     }),
                     _ => return Err(texture.conversion_gap()),
                 }
+            } else if texture.texel_swizzle().is_some() && !draws.texel_swizzles[table] {
+                // Nor does a buffer view map a swizzle: the content looks it up.
+                match base.lowers_for_swizzles()[table] {
+                    true => chroma.kinds = chroma.kinds.texels(true),
+                    false => return Err(crate::texture::unswizzled(Some(slot))),
+                }
             }
         }
         let mut words = 0;
@@ -2927,7 +2995,10 @@ impl RenderCommandEncoder {
                 !binding.stride.fetches(bound, most)
             });
         let fold = Fold::new(self.fold.depth(), self.fold.viewport(), pulled);
-        if (words, &aliases, chroma, fold) == (self.words, &self.aliases, self.chroma, self.folded)
+        // Nearly every content is made for no alias, and their lists cost more to compare.
+        let aliased = aliases.any() || self.aliases.any();
+        if (words, chroma, fold) == (self.words, self.chroma, self.folded)
+            && (!aliased || aliases == self.aliases)
             && !self.unsized_memory
         {
             return Ok(());
@@ -3090,6 +3161,17 @@ impl RenderCommandEncoder {
         true
     }
 
+    /// Forgets that a draw owed no copy ([`Facts::apart`]) where `buffer`, bound since, owes one: of
+    /// a buffer's bytes, only an image ahead of them does (`Overs::before`).
+    #[inline(never)]
+    fn bound_apart(&mut self, buffer: &Arc<BufferInner>) {
+        let read = (Reached::Buffer(buffer.span()), Access::Read);
+        let building = recording(&mut self.building);
+        if !building.overs_stand(std::iter::once(read), Outside::Nothing) {
+            self.facts.apart = None;
+        }
+    }
+
     /// Binds `bound` at buffer slot `slot` of `table`. In place of another buffer or copy of bytes
     /// bound with the same stride, it changes what the slot's address, bounds and vertex range
     /// are, which the next draw patches as it patches a moved offset, and whether a buffer the
@@ -3107,6 +3189,9 @@ impl RenderCommandEncoder {
         let patched = stride(&bound).is_some() && stride(held) == stride(&bound);
         if let Bound::Buffer { buffer, .. } = &bound {
             self.facts.managed |= buffer.held().1.is_some();
+            if self.facts.apart.is_some() {
+                self.bound_apart(buffer);
+            }
         }
         self.tables[table].set_buffer(slot, bound);
         self.facts.placed = None;
@@ -3440,8 +3525,8 @@ impl RenderCommandEncoder {
             push[at..at + 8].copy_from_slice(&self.push[at..at + 8]);
         }
         assert_eq!(self.push, push, "other push bytes than the ones held");
-        assert_eq!(
-            self.blocks, blocks,
+        assert!(
+            !draws.spills || self.blocks == blocks,
             "other parameter blocks than the ones held"
         );
     }
@@ -5368,7 +5453,8 @@ impl RenderCommandEncoder {
     ///
     /// An indirect command buffer's records are kept and declare no access, as a heap's block
     /// ([`use_heap`](Self::use_heap)). One declared with a usage that writes takes the primitive
-    /// types of the draws the encoder's functions encode, for every execution encoded after it, as
+    /// types of the draws the encoder's functions encode, and what the CPU set of the commands they
+    /// may copy, for every execution encoded after it, as
     /// [`ComputeCommandEncoder::use_resource`](crate::ComputeCommandEncoder::use_resource) says.
     ///
     /// A texture of `Memoryless` storage, of any usage, declares nothing, answers `Ok`, and fails
@@ -5386,8 +5472,10 @@ impl RenderCommandEncoder {
     ) -> Result<(), Error> {
         let building = recording(&mut self.building);
         if let Resource::IndirectCommandBuffer(commands) = resource {
-            if usage.access().is_some_and(|access| access.writes()) {
-                (self.declared.all.commands_written()).declare(building, commands)?;
+            let written = self.declared.all.commands_written();
+            match usage.access().is_some_and(|access| access.writes()) {
+                true => written.declare(building, commands)?,
+                false => written.declare_read(building, commands)?,
             }
         }
         let declared = &mut self.declared;
@@ -5402,6 +5490,9 @@ impl RenderCommandEncoder {
         declared.held |=
             access.reads() && (self.pass.held()).any(|attachment| attachment.hazard_id() == id);
         self.facts.placed = None;
+        if added.changed {
+            self.facts.apart = None;
+        }
         // The facts a draw holds take the declared writes and what reaches a Managed buffer's device
         // copy (`Facts::find`, `overs_after`), and one that adds nothing to those made leaves them
         // as they are; each draw looks at the other declared reads itself.
@@ -5447,6 +5538,7 @@ impl RenderCommandEncoder {
         // SAFETY: as in `use_resource`.
         let (changed, managed) = unsafe { self.declared.all.add_heap(building, heap) };
         if changed {
+            self.facts.apart = None;
             // An attachment over a buffer of the heap that the pass holds out of its home layout.
             let held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
             self.declared.held |= held;
@@ -6038,7 +6130,7 @@ impl RenderCommandEncoder {
             return Err(Error::Refused(Refusal::NoPipeline));
         };
         let compiled = &state.inner.compiled;
-        let mesh = !PLAIN && matches!(call, Call::Mesh(..));
+        let mesh = !PLAIN && matches!(call, Call::Mesh(..) | Call::MeshCommand(_));
         if compiled.mesh.is_some() != mesh {
             return Err(Error::Refused(Refusal::MeshDraw));
         }
@@ -6070,7 +6162,11 @@ impl RenderCommandEncoder {
         }
         // And their own buffers, unless the buffer's commands inherit the encoder's.
         let binds = !PLAIN
-            && matches!(call, Call::Commands { buffer, .. } if !buffer.commands().inherits_buffers);
+            && match call {
+                Call::Commands { buffer, .. } => !buffer.inherits_buffers(),
+                Call::MeshCommand(command) => !command.buffer.inherits_buffers(),
+                _ => false,
+            };
         if patches && !executes && self.factors.is_none() {
             return Err(Error::Refused(Refusal::NoTessellationFactorBuffer));
         }
@@ -6098,9 +6194,11 @@ impl RenderCommandEncoder {
         // draw's count is the GPU's, so its indices are checked to start inside the buffer: one
         // index there.
         let indexed = match call {
-            Call::Direct { .. } | Call::Patches { .. } | Call::Commands { .. } | Call::Mesh(..) => {
-                None
-            }
+            Call::Direct { .. }
+            | Call::Patches { .. }
+            | Call::Commands { .. }
+            | Call::Mesh(..)
+            | Call::MeshCommand(_) => None,
             Call::Indexed {
                 index_count,
                 indices,
@@ -6155,10 +6253,10 @@ impl RenderCommandEncoder {
         // storage alias. A draw whose content is bound again anyway asks it there.
         if let (true, Some(base)) = (self.facts.held, &self.base) {
             let draws = &base.inner.compiled.draws;
-            let (reads, writes) = (draws.handle_float_images, draws.handle_float_writes);
+            let through = draws.through_handles();
             let aliased = self.declared.all.alias_write.is_some();
-            if (reads || writes)
-                && !Kinds::reached(&self.core.counters, reads, writes, aliased)
+            if through.any()
+                && !Kinds::reached(&self.core.counters, through, aliased)
                     .reads_under(self.chroma.kinds)
             {
                 self.facts.held = false;
@@ -6244,7 +6342,7 @@ impl RenderCommandEncoder {
         // enable to the colour aspect, and every other draw to none.
         let looped = reads.as_ref().is_some_and(|reads| reads.looped);
         if !self.facts.held {
-            let holds = !executes && !draws.copies_commands;
+            let holds = !executes;
             self.check_facts(binds)?;
             self.facts.held = holds;
         }
@@ -6260,6 +6358,7 @@ impl RenderCommandEncoder {
             Call::Indirect { .. } => None,
             Call::Commands { sequences, .. } => Some(sequences),
             Call::Mesh(call, _) => Some(u32::from(!call.empty)),
+            Call::MeshCommand(_) => Some(1),
         };
         let [instance_count, base_instance] = instances.unwrap_or([1, 0]);
         if count == Some(0) || instance_count == 0 {
@@ -6369,7 +6468,8 @@ impl RenderCommandEncoder {
             }
             _ => (None, 0),
         };
-        let commands = execution.is_some();
+        let of_meshes = !PLAIN && matches!(call, Call::MeshCommand(_));
+        let commands = execution.is_some() || of_meshes;
         // A command drawn apart writes and reads what its state does, as a direct draw.
         let several = commands && made.is_some();
         // What a draw reaches that each draw looks at again: an attachment of its pass through a
@@ -6407,15 +6507,14 @@ impl RenderCommandEncoder {
                 },),
             "a texture over a buffer the draw's encoder did not mark"
         );
-        let each = reads.is_some()
+        let asks = reads.is_some()
             || looks_managed(building, &self.facts, || {
                 index_buffer.is_some_and(|buffer| buffer.managed_overs().is_some())
                     || arguments.is_some_and(|buffer| buffer.managed_overs().is_some())
                     || factors.is_some_and(|(buffer, _)| buffer.managed_overs().is_some())
                     || (patch_buffers.iter().flatten())
                         .any(|buffer| buffer.managed_overs().is_some())
-            })
-            || overs;
+            });
         // The colours the draw writes, where a draw that wrote none read them before it. An
         // execution's commands may each set a pipeline of their own: it may write every colour,
         // and may write none.
@@ -6461,7 +6560,7 @@ impl RenderCommandEncoder {
         {
             self.building().count(Metric::ColorlessAttachmentReads);
         }
-        match each {
+        match asks || overs {
             true => {
                 let [patch_indices, control_points] = patch_buffers;
                 let index = [index_buffer, arguments, patch_indices, control_points];
@@ -6958,7 +7057,14 @@ impl RenderCommandEncoder {
                             (Launch::Pieces { .. }, None) => {}
                         }
                     }
-                    Call::Commands { .. } | Call::Mesh(..) => {}
+                    Call::MeshCommand(of) if !PLAIN => {
+                        let tasks = (core.mesh.as_ref())
+                            .expect("a buffer of mesh draws is made only on a device with them");
+                        let (records, at) = of.counts();
+                        let stride = mesh_draw::RECORD;
+                        tasks.cmd_draw_mesh_tasks_indirect(command, records, at, 1, stride)
+                    }
+                    Call::Commands { .. } | Call::Mesh(..) | Call::MeshCommand(_) => {}
                     _ => launch(
                         device,
                         command,
@@ -6999,9 +7105,9 @@ impl RenderCommandEncoder {
         }
         // The rendering ended for this draw's writes where earlier draws may read what they reach.
         debug_assert!(!(self.follows || self.read_before) || !writes_memory);
-        // A draw through a content made for the kind of a texture has the next ask all it asks too,
-        // whatever state is set between: a look at the short path first would be work done twice.
-        if PLAIN && lasts && !each && run == WordsRun::Plain && !of_kinds {
+        // A draw through a content made for the kind of a texture has the next ask all it asks too:
+        // it counts such draws, and asks the content of the samplers set since.
+        if PLAIN && lasts && !asks && run == WordsRun::Plain && !of_kinds {
             self.settled = Settled::Asks;
         }
         Ok(())
@@ -7019,11 +7125,10 @@ impl RenderCommandEncoder {
             return Err(Error::Refused(Refusal::NoPipeline));
         };
         let draws = &state.inner.compiled.draws;
-        // Looked at by each draw of a state that copies commands, which never holds its facts, and
-        // once for one that encodes draws.
+        // Once for a state that copies commands or encodes draws.
         if draws.reaches_commands {
             let building = self.building.as_deref_mut();
-            reached_commands(draws, &self.core, building, &mut self.declared.all)?;
+            reached_commands(draws, building, &mut self.declared.all)?;
         }
         if let Some(building) = self.building.as_deref_mut() {
             building.last_draw.vertex = None;
@@ -7073,7 +7178,7 @@ impl RenderCommandEncoder {
         // is in memory from here (`crate::constants`). The slots an
         // execution's commands bind themselves are neither read nor checked for it, and the
         // next draw checks them.
-        let (mut nil, mut zero, mut whole) = (0, 0, 0);
+        let (mut nil, mut zero, mut whole, mut texels) = (0, 0, 0, 0);
         let addresses = &draws.addresses;
         for &(table, slot, mask) in &addresses.slots {
             match self.tables[table].buffers.get(slot as usize) {
@@ -7090,10 +7195,13 @@ impl RenderCommandEncoder {
         if addresses.whole {
             whole = self.core.ring.whole(&self.core)?;
         }
+        if addresses.texels {
+            texels = crate::texel_swizzles::address(&self.core)?;
+        }
         for (_, constants) in &draws.constant_data {
             constants.hold(&self.core)?;
         }
-        self.facts.nil = (nil, zero, whole);
+        self.facts.nil = (nil, zero, whole, texels);
         Ok(())
     }
 
@@ -7143,8 +7251,8 @@ impl RenderCommandEncoder {
     // Inlined: as `taken_pipeline`.
     #[inline(always)]
     fn place_blocks(&mut self) -> Result<(), Error> {
-        let Some(state) = (self.pipeline.as_ref())
-            .filter(|state| state.inner.compiled.draws.blocks != [None; TABLES])
+        let Some(state) =
+            (self.pipeline.as_ref()).filter(|state| state.inner.compiled.draws.spills)
         else {
             return Ok(());
         };
@@ -7166,13 +7274,14 @@ impl RenderCommandEncoder {
     ///
     /// Err: as [`draw`](Self::draw).
     fn facts_again(&mut self) -> Result<bool, Error> {
-        // An odd texture at a slot that no function of the state names asks nothing.
-        let odd = self.tables.iter().any(|table| table.odd != 0)
-            && (self.base.as_ref()).is_some_and(|base| {
-                (odd_slots(&base.inner.compiled.draws, &self.tables))
-                    .next()
-                    .is_some()
-            });
+        // An odd texture at a slot that no function of the state names asks nothing. Of one over a
+        // buffer the facts say whether an attachment of the pass lies over the same bytes, and the
+        // copies between the two are asked for after.
+        let odd = (self.base.as_ref()).is_some_and(|base| {
+            odd_slots(&base.inner.compiled.draws, &self.tables).any(|(table, slot, _)| {
+                !(self.tables[table].texture(slot)).is_some_and(|t| t.plain() || t.plain_over())
+            })
+        });
         if self.primitives.0 == vk::PrimitiveTopology::POINT_LIST || odd {
             return Ok(false);
         }
@@ -7191,7 +7300,9 @@ impl RenderCommandEncoder {
             return Ok(false);
         }
         self.find_facts()?;
-        debug_assert!(!self.facts.attachments, "an attachment read as a plain one");
+        if self.facts.attachments {
+            return Ok(false);
+        }
         self.check_facts(false)?;
         self.facts.held = true;
         if self.facts.host {
@@ -7386,7 +7497,11 @@ impl RenderCommandEncoder {
             unsized_memory: _,
             blocks: _,
         } = self;
-        !chroma.any() && !took_back && shadowed.is_empty() && !pass.boxes_draws
+        debug_assert!(
+            !chroma.any(),
+            "a draw of a texture's kind has the next ask all"
+        );
+        !took_back && shadowed.is_empty() && !pass.boxes_draws
     }
 
     /// What a draw behind another looks at before the rest, where the encoder is not settled for a
@@ -7523,15 +7638,19 @@ impl RenderCommandEncoder {
             self.building().overs_untracked();
         } else {
             let building = &*recording(&mut self.building);
-            if looks_over(building, &self.tables, &self.declared)
-                || looks_managed(building, &self.facts, || {
-                    (index.is_some_and(|(buffer, _)| buffer.managed_overs().is_some()))
-                        || arguments.is_some_and(|buffer| buffer.managed_overs().is_some())
-                })
-                || self.core.heap_ids.any_linked()
-                    && !self.placed_apart([index.map(|(buffer, _)| buffer), arguments])
-            {
+            let overs = looks_over(building, &self.tables, &self.declared);
+            if looks_managed(building, &self.facts, || {
+                (index.is_some_and(|(buffer, _)| buffer.managed_overs().is_some()))
+                    || arguments.is_some_and(|buffer| buffer.managed_overs().is_some())
+            }) {
                 return Ok(false);
+            }
+            let linked = self.core.heap_ids.any_linked();
+            if overs || linked {
+                let named = [index.map(|(buffer, _)| buffer), arguments];
+                if overs && !self.overs_stand(named) || linked && !self.placed_apart(named) {
+                    return Ok(false);
+                }
             }
             self.overs_after(false);
         }
@@ -7664,7 +7783,11 @@ impl RenderCommandEncoder {
         range: std::ops::Range<u32>,
     ) -> Result<(), Error> {
         buffer.check_range(self.building().device.core(), &range)?;
+        if let Ok(layout) = buffer.meshes() {
+            return self.execute_meshes((buffer, layout), range, None);
+        }
         buffer.check_draws()?;
+        buffer.states().drawn_alike(&range)?;
         let sequences = range.end - range.start;
         let runs = (buffer.states()).runs(self.building().uncommitted(), range);
         self.keep_indices(&runs);
@@ -7796,7 +7919,10 @@ impl RenderCommandEncoder {
         if !buffer.is_of(device) || !range_buffer.is_of(device) {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
-        buffer.check_draws()?;
+        let meshes = buffer.meshes().ok();
+        if meshes.is_none() {
+            buffer.check_draws()?;
+        }
         if offset % 4 != 0
             || offset
                 .checked_add(8)
@@ -7809,7 +7935,12 @@ impl RenderCommandEncoder {
             self.count_execution(0);
             return Ok(());
         }
+        if let Some(layout) = meshes {
+            let every = 0..buffer.size();
+            return self.execute_meshes((buffer, layout), every, Some((range_buffer, offset)));
+        }
         let range = BufferObject::gpu_address(range_buffer).wrapping_add(offset);
+        buffer.states().drawn_alike(&(0..buffer.size()))?;
         // The parts of every run first, so that the rendering ends once for all their counts.
         let runs = (buffer.states()).runs(self.building().uncommitted(), 0..buffer.size());
         self.keep_indices(&runs);
@@ -8178,6 +8309,29 @@ impl RenderCommandEncoder {
             let placed = self.building().write_ring_placed(&bytes)?;
             *counts = Some(PartCounts::new(placed, each));
         }
+        let dispatches = (runs.iter())
+            .filter_map(|(commands, part, counts)| Some((parts(commands, *part), (*counts)?)))
+            .flat_map(|(parts, at)| {
+                (0..parts).step_by(each as usize).map(move |first| {
+                    let block: u64 = at.block_of(first);
+                    (block, (parts - first).min(each))
+                })
+            });
+        let dispatches: Vec<_> = dispatches.collect();
+        self.counts_ahead(pipeline, &dispatches)
+    }
+
+    /// Ends the rendering, runs the compute `pipeline`, a kernel of the device's own that writes the
+    /// counts of the commands an execution draws, over each of `dispatches`, its parameter block's
+    /// address in the ring and its workgroups, records one global barrier and begins the rendering
+    /// again, loading what it stored.
+    ///
+    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+    fn counts_ahead(
+        &mut self,
+        pipeline: vk::Pipeline,
+        dispatches: &[(u64, u32)],
+    ) -> Result<(), Error> {
         // The commands fetch what the draws before them left of a colour, which the first of them
         // would find by `drew`: what a shadow holds of it is out of date from here.
         if self.drew {
@@ -8193,26 +8347,19 @@ impl RenderCommandEncoder {
         self.flush_away();
         self.interrupt(false, |building, core, _| {
             let command = building.ordered_command()?;
-            for (commands, part, counts) in runs.iter() {
-                let Some(at) = counts else {
-                    continue;
-                };
-                let parts = parts(commands, *part);
+            for &(block, groups) in dispatches {
                 // SAFETY: the command buffer is the current segment's and records outside any
                 // rendering; the pipeline is the device's, of its layout, the kernel's push field
                 // lies in the layout's one push range, of `PUSH_STAGES`, and its block in the
                 // ring, which the command buffer keeps until it retires.
                 unsafe {
                     building.bind_compute(core, command, pipeline);
-                    for first in (0..parts).step_by(each as usize) {
-                        let push = at.block_of(first).to_le_bytes();
-                        if building.push_needed(&push) {
-                            let (layout, stages) = (core.layout, PUSH_STAGES);
-                            (core.device).cmd_push_constants(command, layout, stages, 0, &push);
-                        }
-                        let groups = (parts - first).min(each);
-                        core.device.cmd_dispatch(command, groups, 1, 1);
+                    let push = block.to_le_bytes();
+                    if building.push_needed(&push) {
+                        let (layout, stages) = (core.layout, PUSH_STAGES);
+                        (core.device).cmd_push_constants(command, layout, stages, 0, &push);
                     }
+                    core.device.cmd_dispatch(command, groups, 1, 1);
                 }
             }
             building.barrier(command, Reach::Commands, Metric::OtherBarriers);
@@ -8802,11 +8949,7 @@ impl RenderCommandEncoder {
             true => {
                 // The buffers it reads owe copies back only where it reaches memory outside its
                 // resources or such an image is ahead of its buffer.
-                let outside = match draws.reads_unbound {
-                    _ if draws.writes_unbound || commands => Outside::Anything,
-                    true => Outside::DrawReads,
-                    false => Outside::Nothing,
-                };
+                let outside = outside(draws, commands);
                 let buffers = outside != Outside::Nothing || building.overs_ahead();
                 let vertex = (vertex_reads.clone())
                     .filter(|_| buffers)
@@ -8946,6 +9089,44 @@ impl RenderCommandEncoder {
             }
         }
         true
+    }
+
+    /// Whether a draw that reads the buffers `named` beside what is bound and declared owes no
+    /// copy of a texture over a buffer in an image of its own (`crate::over`): asked of what is
+    /// bound and declared once, while neither it nor what the segment did to such textures changes.
+    #[inline(never)]
+    fn overs_stand(&mut self, named: [Option<&Buffer>; 2]) -> bool {
+        let building = &*recording(&mut self.building);
+        let read = |buffer: &Arc<BufferInner>| (Reached::Buffer(buffer.span()), Access::Read);
+        let ahead = building.overs_ahead();
+        if ahead {
+            let named =
+                (named.into_iter().flatten()).map(|buffer| read(BufferObject::object(buffer)));
+            if !building.overs_stand(named, Outside::Nothing) {
+                return false;
+            }
+        }
+        let turn = building.overs_turn();
+        if turn.is_some() && self.facts.apart == turn {
+            return true;
+        }
+        let Some(state) = &self.pipeline else {
+            return false;
+        };
+        let (draws, tables) = (&state.inner.compiled.draws, &self.tables);
+        let outside = outside(draws, false);
+        let buffers = outside != Outside::Nothing || ahead;
+        let vertex = (draws.bindings.iter())
+            .filter(|_| buffers)
+            .filter_map(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index))
+            .map(read);
+        let declared = &self.declared.all.each;
+        let reached = slots(draws, tables, declared, buffers, (false, true));
+        let stands = building.overs_stand(reached.chain(vertex), outside);
+        if stands {
+            self.facts.apart = turn;
+        }
+        stands
     }
 
     /// A draw's uses of heap placements with links (`crate::alias`): its marks, the segment ended
@@ -10384,6 +10565,9 @@ fn planes_stored(building: &mut Building, t: &Target, y: &YCbCrTarget, whole: bo
 #[cfg(m2v_draws_checked)]
 pub(crate) mod checked;
 mod pass_cut;
+
+mod mesh_commands;
+use mesh_commands::MeshCommand;
 pub use pass_cut::{KeptWhole, PassCut};
 
 #[cfg(test)]
@@ -10588,27 +10772,29 @@ fn patch_reads<'a>(
     Ok([reads.patches, reads.control_points])
 }
 
-/// What each find of the facts of a draw asks of `draws`' functions, which copy render commands or
-/// encode draws: whether they may copy them, and that the types they name go to each buffer the
-/// encoder declares written, once for the state: a buffer declared later takes them as it is.
+/// What the find of the facts of a draw gives the buffers the encoder declares written, where
+/// `draws`' functions copy render commands or encode draws: what the commands they may copy hold,
+/// and the types of the draws they encode, once for the state. A buffer declared later takes them as
+/// it is.
 ///
-/// Err: as [`Indirect::no_command_copies`](crate::indirect::Indirect::no_command_copies) and
+/// Err: as [`Written::copies_draws`](crate::command_functions::Written::copies_draws) and
 /// [`Written::encode`](crate::command_functions::Written::encode).
 #[inline(never)]
 fn reached_commands(
     draws: &Draws,
-    core: &Core,
     building: Option<&mut Building>,
     declared: &mut DeclaredResources,
 ) -> Result<(), Error> {
-    if let (true, Some(indirect)) = (draws.copies_commands, &core.indirect) {
-        indirect.no_command_copies()?;
+    let Some(building) = building else {
+        return Ok(());
+    };
+    let written = declared.commands_written();
+    if draws.copies_commands {
+        written.copies_draws(building)?;
     }
-    match building {
-        Some(building) if !draws.encodes.is_empty() => {
-            (declared.commands_written()).encode(building, None, draws.encodes)
-        }
-        _ => Ok(()),
+    match draws.encodes.is_empty() {
+        true => Ok(()),
+        false => written.encode(building, &draws.encodes),
     }
 }
 
@@ -10636,10 +10822,17 @@ fn primitives(primitive_type: PrimitiveType) -> (vk::PrimitiveTopology, bool) {
     (vk::PrimitiveTopology::from_raw(topology.as_raw()), restart)
 }
 
+/// The addresses of the runtime's own memory a draw's parameters hold, each 0 where they hold none:
+/// the nil buffer's (`Ring::nil`), the zero range's (`Ring::zero`), the whole
+/// execution range's (`Ring::whole`) and the texture buffers' swizzle table's
+/// (`crate::texel_swizzles`).
+type Owns = (u64, u64, u64, u64);
+
 /// Fills `push`, the push bytes of a draw of `state`, and `blocks`, each function's parameter block
 /// where its fields spill (`Draws::blocks`; their addresses the caller writes once they are in the
 /// ring), from the `tables`, a buffer argument bound to nothing taking `nil`, the nil buffer's
-/// address, and bounds of 0 and 0, a checked load's zero range at `zero`: a texture whose image the
+/// address, and bounds of 0 and 0, a checked load's zero range at `zero`, the texture buffers'
+/// swizzle table at `texels`: a texture whose image the
 /// pass `moved` to the feedback layout reads through its second element in that layout, one of an
 /// image moved to the general layout through its element there, and one in `shadow_slots`, which
 /// reads a shadow, through its second element, the shadow's; a colour
@@ -10655,9 +10848,9 @@ fn primitives(primitive_type: PrimitiveType) -> (vk::PrimitiveTopology, bool) {
 #[inline(never)]
 fn fill_push(
     (push, blocks): (&mut Vec<u8>, &mut [Vec<u8>; TABLES]),
-    (tables, (nil, zero, whole), [factors, patches, control_points]): (
+    (tables, (nil, zero, whole, texels), [factors, patches, control_points]): (
         &[Tables; TABLES],
-        (u64, u64, u64),
+        Owns,
         [u64; 3],
     ),
     [alpha_test, viewports, stride, scale, points]: [u32; 5],
@@ -10669,9 +10862,11 @@ fn fill_push(
     let ids = &state.inner.numbered.ids;
     push.clear();
     push.resize(draws.push_len.next_multiple_of(4) as usize, 0);
-    for (block, made) in blocks.iter_mut().zip(&draws.blocks) {
-        block.clear();
-        block.resize(made.map_or(0, |(len, _)| len as usize), 0);
+    if draws.spills {
+        for (block, made) in blocks.iter_mut().zip(&draws.blocks) {
+            block.clear();
+            block.resize(made.map_or(0, |(len, _)| len as usize), 0);
+        }
     }
     // Nothing of the pass or the draw sends a texture's slot elsewhere: each is its own element.
     let own = moved.is_empty() && shadow_slots.is_empty() && in_place.slots.is_empty();
@@ -10690,6 +10885,9 @@ fn fill_push(
                 bytes[at..at + 8].copy_from_slice(&tables.bounds(slot));
             }
             FieldValue::ZeroAddress => bytes[at..at + 8].copy_from_slice(&zero.to_le_bytes()),
+            FieldValue::TexelSwizzles => {
+                bytes[at..at + 8].copy_from_slice(&texels.to_le_bytes());
+            }
             FieldValue::ConstantData => {
                 let data = (draws.constant_data.iter()).find(|&&(of, _)| of == table);
                 let address = data.map_or(0, |(_, constants)| constants.address());
@@ -10888,12 +11086,17 @@ fn call_push(
             commands_push(places, draws, (buffer, first, indexed), range);
         }
         Call::Mesh(call, arguments) => {
+            // A state made for indirect command buffers reads a command's record, of this draw.
+            if draws.records {
+                return mesh_record(building, places, draws, (&call, arguments));
+            }
             let counts = match arguments {
                 Some((buffer, offset)) => buffer.gpu_address().wrapping_add(offset),
                 None => building.write_ring(&mesh_draw::count_bytes(call.counts))?,
             };
-            mesh_push(places, draws, &call.regions, counts);
+            mesh_push::<false>(places, draws, &call.regions, (counts, 0));
         }
+        Call::MeshCommand(command) => command.push(places, draws),
         _ if draws.patch_records => {
             let record = building.write_ring(&direct_record(patches))?;
             let (push, blocks) = places;
@@ -10909,6 +11112,34 @@ fn call_push(
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// Patches `push` and `blocks`, as [`fill_push`] filled them for `draws`, for a mesh draw of the
+/// encoder's own with a state made for indirect command buffers, whose functions read their regions
+/// where a command's record holds them: one of the draw's own, in `building`'s ring, its counts
+/// behind its regions.
+///
+/// Err: as [`Building::write_ring`].
+// Apart: a mesh draw of another state pays nothing for it.
+#[inline(never)]
+fn mesh_record(
+    building: &mut Building,
+    places: (&mut Vec<u8>, &mut [Vec<u8>; TABLES]),
+    draws: &Draws,
+    (call, arguments): (&MeshCall, Option<(&Buffer, u64)>),
+) -> Result<(), Error> {
+    const REGIONS: usize = IndirectMeshLayout::REGION_BYTES as usize;
+    let mut bytes = [0; REGIONS + mesh_draw::RECORD as usize];
+    let (regions, counts) = bytes.split_at_mut(REGIONS);
+    regions.copy_from_slice(&IndirectMeshLayout::region_bytes(call.regions));
+    counts.copy_from_slice(&mesh_draw::count_bytes(call.counts));
+    let record = building.write_ring(&bytes)?;
+    let counts = match arguments {
+        Some((buffer, offset)) => buffer.gpu_address().wrapping_add(offset),
+        None => record + REGIONS as u64,
+    };
+    mesh_push::<true>(places, draws, &call.regions, (counts, record));
     Ok(())
 }
 
@@ -10962,13 +11193,13 @@ fn commands_push(
 
 /// Writes a mesh draw's regions and group counts into `push` and `blocks`, as [`fill_push`]
 /// filled them for `draws`: each `DispatchRegion` its stage's region of `regions` (the object's,
-/// then the mesh's, `crate::mesh_draw`), and each `GroupCountsAddress` the counts' address
-/// `counts`.
-fn mesh_push(
+/// then the mesh's, `crate::mesh_draw`), each `GroupCountsAddress` the counts' address
+/// `counts`, and, of a draw with a `RECORD`, each `IndirectRecords` its address `record`.
+fn mesh_push<const RECORD: bool>(
     (push, blocks): (&mut Vec<u8>, &mut [Vec<u8>; TABLES]),
     draws: &Draws,
     regions: &[[u8; 32]; 2],
-    counts: u64,
+    (counts, record): (u64, u64),
 ) {
     for &(place, table, value) in &draws.fields {
         let (bytes, at) = match place {
@@ -10981,6 +11212,9 @@ fn mesh_push(
                 bytes[at..at + 32].copy_from_slice(region);
             }
             FieldValue::GroupCounts => bytes[at..at + 8].copy_from_slice(&counts.to_le_bytes()),
+            FieldValue::IndirectRecords if RECORD => {
+                bytes[at..at + 8].copy_from_slice(&record.to_le_bytes());
+            }
             _ => {}
         }
     }

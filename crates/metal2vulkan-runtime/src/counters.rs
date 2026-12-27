@@ -2005,10 +2005,10 @@ impl Counters {
     }
 
     /// Gives the first slot of [`Gauges::threads`] that holds `from`, 0 for a free one, to the thread
-    /// `to`, where there is one.
-    pub(crate) fn slot_of(&self, from: u64, to: u64) {
+    /// `to`; false where none does.
+    pub(crate) fn slot_of(&self, from: u64, to: u64) -> bool {
         (self.atomics.threads.iter())
-            .any(|slot| (slot.compare_exchange(from, to, Relaxed, Relaxed)).is_ok());
+            .any(|slot| (slot.compare_exchange(from, to, Relaxed, Relaxed)).is_ok())
     }
 
     /// No Metal counterpart: the live count of each kind of resource.
@@ -3312,6 +3312,17 @@ counted! {
     /// return, in total: the time the driver may have held them behind the frees, with their own
     /// time in the driver. Each call's time is added as it returns.
     submit_call_nanos_during_frees: u64 = SubmitCallNanosDuringFrees,
+    /// The longest of those calls, in nanoseconds: the most one submission may have waited out of a
+    /// free. A maximum since the device was made, so the difference of two reads does not apply to
+    /// it.
+    submit_call_during_frees_max_nanos: u64 = SubmitCallDuringFreesMaxNanos,
+    /// The block-maker thread's frees of memory given back (imported and exported blocks, released
+    /// textures' own allocations, surface planes' imports) made at no moment clear of a submit:
+    /// with a command buffer recording, or one committed and due to be submitted. Each had waited
+    /// for such a moment for a second since it was given back, or went as more than 64 MiB
+    /// ([`Gauges::unfreed_bytes`]) or more than 32 pieces waited. A program that leaves such moments
+    /// counts none.
+    frees_past_moment: u64 = FreesPastMoment,
     /// Allocations of the pool's Shared class, unit or long, made within a second after an idle
     /// allocation of the class and of the same length was freed, which would have served the takes
     /// of this one: memory given back and taken again, the pool looping. Each free counts one such
@@ -4637,6 +4648,12 @@ counted! {
     /// (`PipelineInterface::handle_float_images`) runs the content lowered under
     /// `LoweringInputs::xr_srgb_handles`.
     () => XrSrgbTextures,
+    /// The texture buffers, and views of them, that read through a swizzle
+    /// (`TextureInner::texel_swizzle`), read inside the crate alone: while any lives, a draw or
+    /// dispatch of a stage that may read a texture buffer through a handle
+    /// (`PipelineInterface::handle_texel_reads`) runs the content lowered under
+    /// `LoweringInputs::texel_swizzles`.
+    () => SwizzledTextureBuffers,
     /// The textures of an `_sRGB` two-plane format that shaders may read through an index of
     /// their own, read inside the crate alone: while any lives, a draw or dispatch of a stage that
     /// reaches a `float` colour texture through a handle runs the content lowered under

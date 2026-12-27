@@ -1558,8 +1558,9 @@ fn finish(
 
     // An object function's partial threadgroups read its region; so do a kernel's under its input.
     mesh::plan_partial_groups(&mut cx)?;
-    // A kernel an indirect command dispatches reads its regions of its command's record.
-    stage_io::record::plan_kernel(&mut cx);
+    // A kernel an indirect command dispatches, and a mesh render pipeline's function one draws
+    // with, reads its regions of its command's record.
+    stage_io::record::plan_own(&mut cx);
     let slots = access::finish_slots(&mut cx, m)?;
     if let Some(body) = (cx.entry.module.func(cx.entry.func)).and_then(|f| f.body.as_ref()) {
         cx.families.access.joined = access::joined::plan(&cx, &sel.strategy, body, m)?;
@@ -1700,7 +1701,8 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
 /// vertex function that writes `[[render_target_array_index]]` stores `Layer` 0
 /// (`PushField::RenderTargetArrayLength`); the address of the runtime's memory that holds a
 /// kernel's private arena past the floor (`PushField::PrivateArenaAddress`), and of the
-/// pipeline's constant data (`PushField::ConstantDataAddress`); the draw's viewport
+/// pipeline's constant data (`PushField::ConstantDataAddress`); the address of the texture
+/// buffers' swizzle table (`PushField::TexelSwizzles`); the draw's viewport
 /// count, at or past which a vertex function that writes `[[viewport_array_index]]` stores
 /// `ViewportIndex` 0 (`PushField::ViewportCount`); the draw's viewport depth range, which a
 /// vertex function under the depth range fold folds into its position
@@ -1777,6 +1779,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::RenderTargetArrayLength
         | PushField::PrivateArenaAddress
         | PushField::ConstantDataAddress
+        | PushField::TexelSwizzles
         | PushField::ViewportCount
         | PushField::DepthRangeFold
         | PushField::ViewportFold

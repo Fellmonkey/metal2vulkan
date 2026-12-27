@@ -440,6 +440,8 @@ pub(crate) struct Building {
     /// dynamic strides undefined (Vulkan's dynamic state). Vulkan keeps a binding across
     /// renderings and pipeline binds of one command buffer.
     vertex: Vec<(u32, vk::Buffer, u64, Option<u64>)>,
+    /// A binding of `vertex` may hold a stride.
+    strided: bool,
     /// How often `vertex` changed: while it stands, the bindings an encoder's last draw bound are
     /// the ones held ([`LastDraw::vertex`]).
     vertex_changes: u64,
@@ -578,17 +580,21 @@ impl Pushed {
             self.write_prefix(push);
             return Some(0..push.len());
         }
-        // The sixteens that are alike at each end: most draws that fill their push bytes again
-        // change few words of them, or none.
-        let alike = |at: usize| self.bytes[at..].first_chunk::<16>() == push[at..].first_chunk();
-        let (mut first, mut end) = (0, push.len());
-        while end - first >= 16 && alike(first) {
-            first += 16;
-        }
-        while end - first >= 16 && alike(end - 16) {
-            end -= 16;
-        }
-        self.draw_range_in(push, first..end)
+        // The sixteens that are alike at each end, and what follows the last whole one: most draws
+        // that fill their push bytes again change few words of them, or none.
+        let (held, held_rest) = self.bytes[..push.len()].as_chunks::<16>();
+        let (new, new_rest) = push.as_chunks::<16>();
+        let mut sixteens = held.iter().zip(new);
+        let first = sixteens.position(|(held, new)| held != new);
+        let first = first.unwrap_or(new.len());
+        // Of the ones after the first that differs.
+        let last = sixteens.rposition(|(held, new)| held != new);
+        let end = match (held_rest == new_rest, last) {
+            (false, _) => push.len(),
+            (true, Some(last)) => (first + last + 2) * 16,
+            (true, None) => (first + 1).min(new.len()) * 16,
+        };
+        self.draw_range_in(push, first * 16..end)
     }
 
     /// [`draw_range`](Self::draw_range) of a `push` as long as the last one that differs from the
@@ -1109,6 +1115,7 @@ impl CommandBuffer {
                         pushed: Pushed::default(),
                         host_written: false,
                         vertex: Vec::new(),
+                        strided: false,
                         vertex_changes: 0,
                         last_draw: LastDraw::default(),
                         index: None,
@@ -1783,6 +1790,7 @@ impl CommandBuffer {
         // it keeps (`crate::reaching`).
         core.pool
             .committed(seq, gpu.unbound, state.times.kernel_start);
+        core.submit_calls.committed(gpu.recorder.is_some());
         let pending = Pending {
             seq,
             next: 0,
@@ -2519,7 +2527,11 @@ impl Building {
         }
         let recorder = match self.gpu.recorder.take() {
             Some(recorder) => recorder,
-            None => core.recorders.take(core)?,
+            None => {
+                let recorder = core.recorders.take(core)?;
+                core.submit_calls.records();
+                recorder
+            }
         };
         self.gpu.recorder.insert(recorder).next(core)
     }
@@ -2588,6 +2600,7 @@ impl Building {
         self.planes = [false; 2];
         self.pushes_lost();
         self.vertex.clear();
+        self.strided = false;
         self.vertex_changes += 1;
         self.index = None;
         self.restarting = None;
@@ -3881,8 +3894,13 @@ impl Building {
         self.gpu.dynamic.forget();
     }
 
-    /// Every vertex binding the command buffer holds, as bound with no dynamic stride.
+    /// Every vertex binding the command buffer holds, as bound with no dynamic stride: nothing
+    /// changes where none has one, as in a program whose vertex descriptors hold their strides.
     fn forget_strides(&mut self) {
+        if !self.strided {
+            return;
+        }
+        self.strided = false;
         for (.., stride) in &mut self.vertex {
             *stride = None;
         }
@@ -3914,6 +3932,7 @@ impl Building {
                 true
             }
         };
+        self.strided |= stride.is_some();
         self.vertex_changes += u64::from(needed);
         needed
     }
@@ -4573,6 +4592,23 @@ impl Building {
             return over::Copies::default();
         }
         self.last().overs.before(reached, outside)
+    }
+
+    /// Whether a command that reaches `reached`, and memory outside its resources as `outside`
+    /// says, owes none of the copies [`overs_owed`](Self::overs_owed) answers ([`Overs::stands`]).
+    pub(crate) fn overs_stand<'a>(
+        &self,
+        reached: impl Iterator<Item = (Reached<'a>, Access)>,
+        outside: Outside,
+    ) -> bool {
+        (self.gpu.segments.last()).is_some_and(|segment| segment.overs.stands(reached, outside))
+    }
+
+    /// While it is the same, a command that owed no copy of textures over buffers owes none: the
+    /// current segment, and what its commands did to them ([`Overs::changes`]).
+    pub(crate) fn overs_turn(&self) -> Option<(usize, u64)> {
+        let segments = &self.gpu.segments;
+        (segments.last()).map(|segment| (segments.len(), segment.overs.changes()))
     }
 
     /// Whether a texture over a buffer in an image of its own that the current segment used has
@@ -5312,6 +5348,9 @@ impl Drop for CbInner {
             }
             let core = device.core();
             core.counters.add(&mut tally);
+            if gpu.recorder.is_some() && core.submit_calls.dropped() {
+                core.pool.nudge();
+            }
             gpu.clear().give_back(core);
             if let Some(pair) = stamps {
                 core.stamps.give_back(pair);
