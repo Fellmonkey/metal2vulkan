@@ -225,9 +225,7 @@ impl AirAbi {
             .iter()
             .flat_map(|e| e.params.iter())
             .filter_map(|p| match &p.role {
-                ParamRole::PatchInput(PatchInput::ControlPoints { function, .. }) => {
-                    Some(*function)
-                }
+                ParamRole::PatchInput(PatchInput::ControlPoints { function, .. }) => *function,
                 _ => None,
             })
     }
@@ -265,9 +263,17 @@ pub struct Version {
     pub patch: u32,
 }
 
-/// The Metal shading language version the module was compiled for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LanguageVersion(pub Version);
+/// The language the module was compiled from, and the version of it: versions of two languages do
+/// not compare, so each is named. A module that names another language is refused
+/// ([`AbiError::BadValue`](crate::error::AbiError::BadValue)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LanguageVersion {
+    /// The Metal shading language (`"Metal"`), which Apple's OpenCL compiler states too.
+    Metal(Version),
+    /// The OpenGL shading language (`"OpenGL GLSL"`), as Apple's OpenGL front end states it: 1.0.0
+    /// whichever `#version` the source asks for.
+    OpenGl(Version),
+}
 
 /// `!air.compile_options`. Each option is `None` when the module does not state it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -427,7 +433,7 @@ impl EntryPoint {
         matches!(self.stage, Stage::Vertex { patch: Some(_) })
             && self.params.iter().any(|b| {
                 matches!(&b.role, ParamRole::PatchInput(PatchInput::ControlPoints { function, .. })
-                    if *function == f)
+                    if *function == Some(f))
             })
     }
 }
@@ -727,8 +733,8 @@ pub enum PatchInput {
     /// `air.patch_control_point_input`: the control-point function and the fields it reads.
     ControlPoints {
         /// `air.patch_control_point_function`: the declaration whose calls fetch a control
-        /// point.
-        function: FuncId,
+        /// point, `None` where the entry fetches none.
+        function: Option<FuncId>,
         /// One per member of the struct that function returns, in member order.
         fields: Vec<ControlPointField>,
     },

@@ -70,6 +70,7 @@ use crate::mesh_descriptors::{
     DescriptorLimits as MeshDescriptorLimits, DescriptorSpec as MeshDescriptorSpec,
     MeshDescriptorFacts, SuppliedLists as MeshSuppliedLists, AWAY as MESH_AWAY,
 };
+use crate::metal_tools::xcrun;
 use crate::pass_descriptors::{
     AttachmentFacts, Indices, Numbers, PassDescriptorFacts, PassSpec, Reads, Row, Shape,
     ASSIGNED_COLOR, DEPTH_AT, MUTATED_AFTER, READ_COLORS as PASS_COLORS, STENCIL_AT, SWEPT_COLOR,
@@ -130,13 +131,14 @@ use metal2vulkan::metal::{
     PatchType, PixelFormat, ReadWriteTextureTier, RenderStages,
 };
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, ClassType};
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSNumber, NSObjectProtocol, NSRange, NSString, NSUInteger,
     NSURL,
 };
 use objc2_metal::MTLBlitOption;
+use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::MTLGPUFamily;
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder,
@@ -175,9 +177,9 @@ use objc2_metal::{
     MTLRenderPipelineFunctionsDescriptor, MTLRenderPipelineReflection, MTLRenderPipelineState,
     MTLRenderStages, MTLResource, MTLResourceOptions, MTLResourceStateCommandEncoder,
     MTLResourceUsage, MTLSamplePosition, MTLSamplerAddressMode, MTLSamplerBorderColor,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerReductionMode,
-    MTLSamplerState, MTLScissorRect, MTLSharedEvent, MTLSharedEventHandle, MTLSize,
-    MTLSparsePageSize, MTLSparseTextureMappingMode, MTLSparseTextureRegionAlignmentMode,
+    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState,
+    MTLScissorRect, MTLSharedEvent, MTLSharedEventHandle, MTLSize, MTLSparsePageSize,
+    MTLSparseTextureMappingMode, MTLSparseTextureRegionAlignmentMode,
     MTLStageInputOutputDescriptor, MTLStencilDescriptor, MTLStencilOperation, MTLStepFunction,
     MTLStorageMode, MTLStoreAction, MTLStoreActionOptions, MTLStructMember, MTLStructType,
     MTLTessellationControlPointIndexType, MTLTessellationFactorFormat,
@@ -859,6 +861,30 @@ fn metal_pointer(held: &MTLPointerType, depth: u32) -> Answer<PointerFacts> {
     })
 }
 
+/// The one Metal device of this Mac whose name or class holds `wanted`. Two drivers of one card
+/// name it alike, and their classes tell them apart.
+fn device_named(wanted: &str) -> Result<Retained<ProtocolObject<dyn MTLDevice>>, String> {
+    let mut labels = Vec::new();
+    let mut found = Vec::new();
+    for device in MTLCopyAllDevices().iter() {
+        let object: &AnyObject = (*device).as_ref();
+        let class = object.class().name().to_string_lossy();
+        let label = format!("{} ({class})", device.name());
+        if label.contains(wanted) {
+            found.push(device);
+        }
+        labels.push(label);
+    }
+    match (found.pop(), found.len()) {
+        (Some(device), 0) => Ok(device),
+        (_, others) => Err(format!(
+            "--device {wanted}: {} of this Mac's Metal devices: {}",
+            if others == 0 { "none" } else { "several" },
+            labels.join(", ")
+        )),
+    }
+}
+
 /// The head of a non-empty array, as the pointer a range setter takes.
 fn array_head<T>(elements: &[T]) -> Answer<std::ptr::NonNull<T>> {
     elements
@@ -872,6 +898,16 @@ impl MetalSide {
     pub fn new() -> Result<Self, String> {
         let device = MTLCreateSystemDefaultDevice()
             .ok_or_else(|| "MTLCreateSystemDefaultDevice returned nil".to_owned())?;
+        Self::on(device)
+    }
+
+    /// The one device of this Mac whose name or class holds `wanted`, and a queue on it.
+    pub fn on_named(wanted: &str) -> Result<Self, String> {
+        Self::on(device_named(wanted)?)
+    }
+
+    /// `device` and a queue on it.
+    fn on(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Result<Self, String> {
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| "MTLDevice::newCommandQueue returned nil".to_owned())?;
@@ -2731,23 +2767,6 @@ fn replace(
     Ok(())
 }
 
-/// Run `xcrun tool args`, answering why it could not.
-fn xcrun(tool: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
-    let output = std::process::Command::new("/usr/bin/xcrun")
-        .arg(tool)
-        .args(args)
-        .output()
-        .map_err(|error| format!("xcrun {tool}: {error}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "xcrun {tool} failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    ))
-}
-
 impl MetalSide {
     /// The pipeline state each distinct kernel a program's per-sample read-backs name, in the
     /// order they are first named.
@@ -4329,10 +4348,6 @@ impl Side for MetalSide {
         descriptor.setLodAverage(spec.lod_average);
         descriptor.setMaxAnisotropy(spec.max_anisotropy as usize);
         descriptor.setCompareFunction(compare_function(spec.compare_function));
-        descriptor.setReductionMode(MTLSamplerReductionMode(
-            spec.reduction_mode.as_raw() as usize
-        ));
-        descriptor.setLodBias(spec.lod_bias);
         descriptor.setSupportArgumentBuffers(spec.support_argument_buffers);
         let sampler = self
             .device
@@ -5796,12 +5811,6 @@ impl Side for MetalSide {
             max_object_threadgroup_memory_bind_count,
             support_dynamic_attribute_stride,
             support_color_attachment_mapping,
-            inherit_depth_stencil_state,
-            inherit_depth_bias,
-            inherit_depth_clip_mode,
-            inherit_cull_mode,
-            inherit_front_facing_winding,
-            inherit_triangle_fill_mode,
         } = *spec;
         let descriptor = MTLIndirectCommandBufferDescriptor::new();
         descriptor.setCommandTypes(MTLIndirectCommandType::from_bits_retain(
@@ -5814,12 +5823,6 @@ impl Side for MetalSide {
         descriptor.setMaxKernelBufferBindCount(max_kernel_buffer_bind_count as usize);
         descriptor.setSupportDynamicAttributeStride(support_dynamic_attribute_stride);
         descriptor.setSupportColorAttachmentMapping(support_color_attachment_mapping);
-        descriptor.setInheritDepthStencilState(inherit_depth_stencil_state);
-        descriptor.setInheritDepthBias(inherit_depth_bias);
-        descriptor.setInheritDepthClipMode(inherit_depth_clip_mode);
-        descriptor.setInheritCullMode(inherit_cull_mode);
-        descriptor.setInheritFrontFacingWinding(inherit_front_facing_winding);
-        descriptor.setInheritTriangleFillMode(inherit_triangle_fill_mode);
         // SAFETY: each count is the bindings the case's own commands set, at or below Metal's 31,
         // and a count of 0 is Metal's own default for the three object and mesh properties.
         unsafe {
@@ -13101,10 +13104,6 @@ impl MetalSide {
                 MTLRenderStages(before.as_raw() as usize),
             ),
             // Deprecated, so sent by name, as the calls below.
-            RenderStep::TextureBarrier => {
-                // SAFETY: the selector takes nothing and answers nothing.
-                let () = unsafe { objc2::msg_send![encoder, textureBarrier] };
-            }
             RenderStep::FragmentTextureSampled {
                 texture,
                 texture_index,

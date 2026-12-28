@@ -3,11 +3,12 @@
 
 use crate::arrays::Arrays;
 use crate::block::{Block, Claim};
+use crate::bound::Size;
 use crate::cache::{self, Caches};
 use crate::cache_thread::{self, CacheThread};
 use crate::command::DeviceLoss;
 use crate::complete::{self, Done};
-use crate::counters::{Counters, Gauge, Site};
+use crate::counters::{Counters, Gauge, Metric, Site};
 use crate::error::{Error, Refusal, ReplayGap};
 use crate::export::Exports;
 use crate::extension::{self, ConsumerFeature, DeviceExtension};
@@ -20,7 +21,7 @@ use crate::instance::{Instance, PhysicalDevice};
 use crate::kept::AddressHasher;
 use crate::kernel_map::KernelMap;
 use crate::made::Made;
-use crate::memory::{self, BlockId, BlockMappings, Memory, MemoryClass, Pool};
+use crate::memory::{self, BlockId, BlockMappings, Holds, Memory, MemoryClass, Pool};
 use crate::own_buffer::OwnBuffer;
 use crate::pass::ResolveModes;
 use crate::pipeline::{PUSH_STAGES, VOTE_BYTES};
@@ -291,6 +292,10 @@ pub(crate) struct Core {
     /// `every_device_gets_one_queue_and_presents_and_submits_on_it` hold it.
     pub(crate) queue: Mutex<vk::Queue>,
     pub(crate) memory_types: floor::MemoryTypes,
+    /// The memory type of the Private blocks taken for buffers alone, where a driver compresses
+    /// memory of the Private type under one of a buffer and a linear image over it and not under
+    /// the other ([`floor::uncompressed`]); `None` where they are Private memory as any other.
+    pub(crate) buffer_memory: Option<u32>,
     /// The flushes and invalidates of Shared memory where its type is not host-coherent: the
     /// device's atom, and the command buffers in flight that may write Shared memory
     /// (`crate::coherence`). `None` where the Shared type is host-coherent, decided at the make:
@@ -414,8 +419,9 @@ pub(crate) struct Core {
     /// on a device without the attachment feedback loop (`crate::bound`); none are made on
     /// another.
     pub(crate) input_sets: crate::bound::SetPools,
-    /// The one pipeline layout of every pipeline: the empty set 0, set 1, and the push window
-    /// over every stage, the translator's `DeviceProfile::push_window` bytes.
+    /// The pipeline layout of every pipeline but those named below: set 0 (empty, or, on a device
+    /// whose kernels bind their buffers, a kernel's every slot), set 1, and the push window over
+    /// every stage, the translator's `DeviceProfile::push_window` bytes.
     pub(crate) layout: vk::PipelineLayout,
     /// The pipeline layout of every pipeline whose functions read a second plane (set 2,
     /// `pipeline::SECOND_PLANE_SET` in the translator, of a texture of a format Metal holds in
@@ -423,6 +429,8 @@ pub(crate) struct Core {
     /// set or push recorded with either layout serves a pipeline of the other, set 2 aside.
     /// `None` where the device holds no set 2 layout (`Arrays`), which makes no such texture.
     pub(crate) planes_layout: Option<vk::PipelineLayout>,
+    /// The pipeline layouts of the kernels' pipelines ([`kernel_layout`](Self::kernel_layout)).
+    kernel_layouts: KernelLayouts,
     /// The pipeline layout of every render pipeline whose fragment function reads an input
     /// attachment (set 3, `pipeline::INPUT_ATTACHMENT_SET` in the translator): [`layout`]'s sets
     /// and push range with set 2 (the second-plane array's layout where the device holds it, else
@@ -638,6 +646,10 @@ pub struct DeviceOptions {
     /// (`Core::has_bug`) are those of a driver with the bug.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) driver_bugs: &'static [DriverBug],
+    /// For the device tests: driver-bug rows of the device's driver that do not apply, so the
+    /// device takes the path a row keeps it from.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) lifted_bugs: &'static [DriverBug],
     /// For the device tests: the view of a device that reports its features otherwise, taking
     /// some away. The floor's check decides on them as this leaves them (`floor::Queried`),
     /// so device creation enables none that is taken away, and the translator's description and
@@ -748,7 +760,11 @@ impl Device {
             view(&mut queried.features);
         }
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        queried.driver_bugs.extend(options.driver_bugs);
+        {
+            let lifted = options.lifted_bugs;
+            queried.driver_bugs.retain(|bug| !lifted.contains(bug));
+            queried.driver_bugs.extend(options.driver_bugs);
+        }
         let capabilities = floor::decide(&queried).map_err(Error::BelowFloor)?;
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let capabilities = match options.memory {
@@ -898,7 +914,7 @@ impl Device {
                 (window, buffers, planes, inputs, fetch_elements),
             )
         };
-        let (memory_types, done, arrays, (layout, planes_layout, inputs_layout)) = match made {
+        let (memory_types, done, arrays, layouts) = match made {
             Ok(made) => made,
             Err(error) => {
                 // SAFETY: nothing made from the device is left.
@@ -906,6 +922,8 @@ impl Device {
                 return Err(error);
             }
         };
+
+        let (layout, planes_layout, inputs_layout, kernel_layouts) = layouts;
 
         // SAFETY: the device was made with one queue of `family`.
         let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
@@ -1044,6 +1062,8 @@ impl Device {
             });
         let lazily_allocated = crate::texture::lazily_allocated_memory_types(&capabilities.memory);
 
+        let buffer_memory = floor::uncompressed(&capabilities, memory_types);
+
         let work = Work::new();
         // SAFETY: the device was created with the floor's features.
         let alignment = unsafe { floor::buffer_requirements(&device) }.alignment;
@@ -1052,7 +1072,8 @@ impl Device {
             counters.clone(),
             granularity,
             alignment,
-        );
+        )
+        .apart(buffer_memory.is_some());
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         if options.idle_clock_held {
             pool.hold_idle_clock_from_making();
@@ -1076,6 +1097,7 @@ impl Device {
             consumer_features,
             queue,
             memory_types,
+            buffer_memory,
             coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
             device_local,
             lazily_allocated,
@@ -1134,6 +1156,7 @@ impl Device {
             input_sets: crate::bound::SetPools::new(crate::bound::Kind::Inputs),
             layout,
             planes_layout,
+            kernel_layouts,
             inputs_layout,
             arrays,
             samplers: Mutex::new(SamplerTable::new(sampler_cap)),
@@ -1705,11 +1728,40 @@ impl Device {
     /// allocation the take made off a multiple of 16; [`Error::Vulkan`] where the device is out of
     /// memory or lost; [`Error::Quiesced`].
     pub fn take_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error> {
+        self.take_for(class, len, Holds::Anything)
+    }
+
+    /// No Metal counterpart: takes a block as [`Device::take_block`] does, of which the consumer
+    /// says that it places buffers alone in it, Managed buffers' device copies among them, and no
+    /// heap ([`HeapRange`](crate::HeapRange)). Textures over those buffers
+    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)) are no heap's, and are made as over
+    /// any buffer. The block is the class's memory as any other, but on a device whose driver may
+    /// keep a buffer's memory and a linear image over it compressed under one and not under the
+    /// other ([`DriverBug::AliasCompression`]): there, where
+    /// the device has such a type on the same memory heap, a Private block taken so is of a memory
+    /// type the driver never compresses, which no optimal image can be placed in, so the textures
+    /// over its buffers and the buffers read each other's bytes.
+    ///
+    /// The word holds on every device: a heap placed in the block is refused
+    /// ([`Refusal::BuffersOnlyBlock`]) whether or not the driver has the fault.
+    /// [`BlockInfo::buffers_only`](crate::BlockInfo::buffers_only) answers it, and
+    /// [`BlockCaptureInfo::buffers_only`](crate::BlockCaptureInfo::buffers_only) carries it to a
+    /// replay.
+    ///
+    /// Err: as [`Device::take_block`].
+    pub fn take_buffer_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error> {
+        self.take_for(class, len, Holds::Buffers)
+    }
+
+    /// A block of `class` for `len` bytes that the consumer places what `holds` says in
+    /// ([`Device::take_block`]).
+    fn take_for(&self, class: MemoryClass, len: u64, holds: Holds) -> Result<Block, Error> {
         let core = &self.shared.core;
         if core.closed() {
             return Err(Error::Quiesced);
         }
-        let memory = core.take_memory(class, len, Site::take(class))?;
+        let site = Site::take(class);
+        let memory = (core.pool).take(core, class, len, core.max_block_len, site, holds)?;
         let info = memory.info();
         let block = memory::Block::new(memory, Arc::clone(core));
         Ok(Block::claim(core, info, block))
@@ -1843,6 +1895,14 @@ impl Device {
     /// A block the consumer holds a handle of. Err: [`Error::NoSuchBlock`].
     pub(crate) fn block(&self, id: BlockId) -> Result<Arc<memory::Block>, Error> {
         self.shared.core.claimed(id)
+    }
+
+    /// The block a heap lies in, which the consumer holds. Err: [`Error::NoSuchBlock`];
+    /// [`Refusal::BuffersOnlyBlock`] for one taken for buffers alone.
+    pub(crate) fn heap_block(&self, id: BlockId) -> Result<Arc<memory::Block>, Error> {
+        let block = self.block(id)?;
+        block.memory.check_heap()?;
+        Ok(block)
     }
 }
 
@@ -2252,11 +2312,19 @@ unsafe fn objects(
         };
         // Each layout of the sets each takes, the second and third where the device holds their
         // sets; each made is destroyed where a later one fails.
-        let sets: [Option<Vec<vk::DescriptorSetLayout>>; 3] = [
+        let mut sets: Vec<Option<Vec<vk::DescriptorSetLayout>>> = vec![
             Some(arrays.set_layouts().to_vec()),
             arrays.planes_set_layouts().map(|sets| sets.to_vec()),
             arrays.inputs_set_layouts().map(|sets| sets.to_vec()),
         ];
+        // Then a smaller size's, and the same with set 2, for each.
+        for size in arrays.smaller_set_layouts() {
+            sets.push(size.map(|sets| sets.to_vec()));
+            sets.push(
+                size.zip(arrays.planes_layout())
+                    .map(|([first, second], planes)| vec![first, second, planes]),
+            );
+        }
         let mut made: Vec<Option<vk::PipelineLayout>> = Vec::new();
         let mut failed = None;
         for sets in &sets {
@@ -2273,6 +2341,11 @@ unsafe fn objects(
                 made[0].expect("the layout of every pipeline"),
                 made[1],
                 made[2],
+                std::array::from_fn(|size| {
+                    let own = |planes| made.get(3 + 2 * size + planes).copied().flatten();
+                    let whole = made[0].expect("the layout of every pipeline");
+                    [own(0).unwrap_or(whole), own(1).or(made[1]).unwrap_or(whole)]
+                }),
             )),
             Some(result) => {
                 for layout in made.into_iter().flatten() {
@@ -2302,13 +2375,18 @@ unsafe fn objects(
 }
 
 /// The device's pipeline layouts ([`objects`]): the one of every pipeline, the one of the
-/// pipelines whose functions read a second plane, where the device holds set 2's layout, and the
-/// one of the pipelines whose fragment function reads an input attachment, where it holds set 3's.
+/// pipelines whose functions read a second plane, where the device holds set 2's layout, the
+/// one of the pipelines whose fragment function reads an input attachment, where it holds set 3's,
+/// and those of the smaller sizes of set 0.
 type Layouts = (
     vk::PipelineLayout,
     Option<vk::PipelineLayout>,
     Option<vk::PipelineLayout>,
+    KernelLayouts,
 );
+
+/// By the size of set 0 in it (`crate::bound::Size`) and whether set 2 is after it, a pipeline layout.
+type KernelLayouts = [[vk::PipelineLayout; 2]; Size::SLOTS.len()];
 
 /// The device's limits a dispatch or a render encoder's state is checked against.
 pub(crate) struct EncoderLimits {
@@ -2432,6 +2510,18 @@ impl Core {
             (true, Some(layout), _, _) | (_, _, true, Some(layout)) => layout,
             _ => self.layout,
         }
+    }
+
+    /// The layout of the pipelines of the kernels whose set 0 is of `size`, and of the sets bound for
+    /// them: of one that reads set 2 where `planes`. On a device whose kernels bind their buffers a
+    /// smaller size has its own, [`layout`](Self::layout)'s push range and set 1 under a set 0 of the
+    /// size's slots, and [`planes_layout`](Self::planes_layout)'s set 2 after them where the device
+    /// holds it; every other is the layout of every pipeline, as
+    /// [`pipeline_layout`](Self::pipeline_layout). A push recorded with any of the device's layouts
+    /// serves a pipeline of each; a set serves those of one size.
+    #[inline(always)]
+    pub(crate) fn kernel_layout(&self, size: Size, planes: bool) -> vk::PipelineLayout {
+        self.kernel_layouts[size.at()][usize::from(planes)]
     }
 
     /// The digest of what the device enabled that a compiled stage can depend on
@@ -2586,6 +2676,32 @@ impl Core {
         }
     }
 
+    /// The memory type of the allocations of `store`.
+    pub(crate) fn store_type(&self, store: memory::Store) -> u32 {
+        match (store, self.buffer_memory) {
+            (memory::Store::Buffers, Some(index)) => index,
+            _ => self.memory_type(store.class()),
+        }
+    }
+
+    /// Why the driver may keep `block` compressed under a linear image and not under its buffer, or
+    /// the other way ([`DriverBug::AliasCompression`]), as the metric that counts a texture over a
+    /// buffer in it, one of a heap where `heap`; `None` where it may not: the row does not apply,
+    /// the block is no Private one of the pool, or its memory is the host's or of the type kept for
+    /// buffers alone.
+    pub(crate) fn compresses_under(&self, block: &Memory, heap: bool) -> Option<Metric> {
+        let compressible = block.class == MemoryClass::Private
+            && block.pooled()
+            && !block.spilled()
+            && self.pool.store_of(block) != memory::Store::Buffers
+            && self.has_bug(DriverBug::AliasCompression);
+        compressible.then_some(match (self.buffer_memory, heap) {
+            (None, _) => Metric::TexturesOverCompressibleNoType,
+            (Some(_), true) => Metric::TexturesOverCompressibleHeap,
+            (Some(_), false) => Metric::TexturesOverCompressibleBlock,
+        })
+    }
+
     /// The error an allocation of `class` in its own type is to fail with, before the driver is
     /// called: the device tests' stand-in for a full device, which only they set. A Private one
     /// fails out of device memory while [`fail_private`](crate::tests::stands::Stands::fail_private) counts, a Shared one
@@ -2640,7 +2756,7 @@ impl Core {
         self.unified_memory
     }
 
-    /// A block of `class` for `len` bytes ([`Pool::take`]).
+    /// A block of `class` for `len` bytes of the runtime's own buffers ([`Pool::take`]).
     ///
     /// Err: what [`Pool::take`] returns; [`Limit::BlockLen`](crate::Limit::BlockLen) past the
     /// device's longest allocation or buffer.
@@ -2651,7 +2767,7 @@ impl Core {
         site: Site,
     ) -> Result<Memory, Error> {
         self.pool
-            .take(self, class, len, self.max_block_len, site, None)
+            .take(self, class, len, self.max_block_len, site, Holds::Buffers)
     }
 
     /// A texture block of `len` bytes, a Private block, with a place for an image that asks for
@@ -2660,7 +2776,14 @@ impl Core {
     /// Err: as [`take_memory`](Self::take_memory).
     pub(crate) fn take_texture_block(&self, len: u64, fits: Fits) -> Result<Memory, Error> {
         let (class, site) = (MemoryClass::Private, Site::TextureBlock);
-        (self.pool).take(self, class, len, self.max_block_len, site, Some(fits))
+        (self.pool).take(
+            self,
+            class,
+            len,
+            self.max_block_len,
+            site,
+            Holds::Images(fits),
+        )
     }
 
     /// A block the consumer holds a handle of. Err: [`Error::NoSuchBlock`].
@@ -2796,10 +2919,12 @@ impl Drop for Core {
         // SAFETY: the device is idle, and nothing made from it is left but these objects.
         let owned = unsafe {
             self.device.destroy_pipeline_layout(self.layout, None);
-            for layout in [self.planes_layout, self.inputs_layout]
+            let smaller = (self.kernel_layouts.into_iter().flatten())
+                .filter(|&layout| layout != self.layout && Some(layout) != self.planes_layout);
+            let others = [self.planes_layout, self.inputs_layout]
                 .into_iter()
-                .flatten()
-            {
+                .flatten();
+            for layout in others.chain(smaller) {
                 self.device.destroy_pipeline_layout(layout, None);
             }
             self.arrays.destroy(&self.device, &self.counters);

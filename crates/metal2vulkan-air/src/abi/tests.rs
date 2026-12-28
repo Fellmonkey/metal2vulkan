@@ -2149,6 +2149,34 @@ fn interpolation_must_be_complete() {
     }
 }
 
+/// A `vertex_value` fragment input (`air.vertex_value`) is refused by its feature, at its argument:
+/// Metal gives per-vertex values from the Apple10 family on.
+#[test]
+fn a_vertex_value_is_refused_by_its_feature() {
+    for keys in [
+        &["air.vertex_value"][..],
+        &["air.vertex_value", "air.arg_unused"],
+    ] {
+        let mut b = ModuleBuilder::new();
+        let handle = b.ptr(AddrSpace::Device);
+        let void = b.void();
+        let fs = entry_fn(&mut b, "fs", void, &[handle]);
+        let mut ops = vec![I(0), S("air.fragment_input"), S("generated(2idj)")];
+        ops.extend(keys.iter().map(|&k| S(k)));
+        let arg = node(&mut b, &ops);
+        let ins = node(&mut b, &[N(arg)]);
+        let outs = node(&mut b, &[]);
+        let e = node(&mut b, &[F(fs), N(outs), N(ins)]);
+        b.named_md("air.fragment", &[e]);
+        let m = b.finish().unwrap();
+        let Err(Error::Unsupported(u)) = decode(&m, &PointeeTable::default(), &mut meter()) else {
+            panic!("{keys:?}: a refusal")
+        };
+        assert_eq!(u.feature, Feature::PerVertexValues, "{keys:?}");
+        assert!(u.location.is_some(), "{keys:?}");
+    }
+}
+
 /// An `interpolant` fragment input (`air.interpolation_function` with its perspective key) is an
 /// opaque device-space handle, sampled where each interpolation function says: no sampling key
 /// and no `air.flat` beside it, and a pointer parameter, as no other fragment input is.
@@ -3424,7 +3452,7 @@ fn module_level_metadata_decodes() {
     );
     assert_eq!(
         abi.language,
-        Some(LanguageVersion(Version {
+        Some(LanguageVersion::Metal(Version {
             major: 3,
             minor: 1,
             patch: 0
@@ -3549,14 +3577,52 @@ fn closed_module_level_sets() {
         }),
         AbiError::UnknownKey,
     );
-    // A language other than Metal.
-    expect_abi(
+    // A language no front end of Apple's names: OpenCL's states Metal's.
+    for name in [
+        "OpenCL",
+        "GLSL",
+        "OpenGL",
+        "opengl glsl",
+        "OpenGL GLSL ",
+        "metal",
+        "",
+    ] {
+        expect_abi(
+            module_with(|b| {
+                let n = node(b, &[S(name), I(1), I(2), I(0)]);
+                b.named_md("air.language_version", &[n]);
+            }),
+            AbiError::BadValue,
+        );
+    }
+}
+
+/// Apple's OpenGL front end names its own language, `OpenGL GLSL` at 1.0.0. The module is that
+/// language's, never Metal's of the same number, and a list that names both is refused as one of
+/// two versions is.
+#[test]
+fn a_module_of_opengl_s_front_end_names_its_language() {
+    type Nodes<'a> = &'a [(&'a str, u64)];
+    let stated = |nodes: Nodes<'_>| {
         module_with(|b| {
-            let n = node(b, &[S("OpenCL"), I(1), I(2), I(0)]);
-            b.named_md("air.language_version", &[n]);
-        }),
-        AbiError::BadValue,
-    );
+            let nodes: Vec<MdId> = nodes
+                .iter()
+                .map(|&(name, major)| node(b, &[S(name), I(major), I(0), I(0)]))
+                .collect();
+            b.named_md("air.language_version", &nodes);
+        })
+    };
+    let one = Version {
+        major: 1,
+        minor: 0,
+        patch: 0,
+    };
+    let language = |nodes: Nodes<'_>| stated(nodes).unwrap().language;
+    let gl = ("OpenGL GLSL", 1);
+    assert_eq!(language(&[gl]), Some(LanguageVersion::OpenGl(one)));
+    assert_eq!(language(&[gl, gl]), Some(LanguageVersion::OpenGl(one)));
+    assert_eq!(language(&[("Metal", 1)]), Some(LanguageVersion::Metal(one)));
+    expect_abi(stated(&[gl, ("Metal", 1)]), AbiError::BadValue);
 }
 
 /// The versions a module Metal links at run time merges from its modules repeat like its compile
@@ -5822,7 +5888,7 @@ fn control_point_fetches_are_exposed() {
     else {
         panic!("a control-point input: {:?}", abi.entries[0].params);
     };
-    assert_eq!(fetches, vec![*function]);
+    assert_eq!(*function, Some(fetches[0]));
     let ParamRole::PatchInput(PatchInput::ControlPoints { fields, .. }) =
         &abi.entries[0].params[0].role
     else {

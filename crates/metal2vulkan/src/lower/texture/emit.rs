@@ -1701,7 +1701,7 @@ fn extended_texel(
     use super::extended_unorm::{self as xr, Lanes, Word};
     let held = decl.usage == ImageUsage::Sampled
         && decl.texel == TexelClass::Float
-        && !(decl.depth || r.depth)
+        && !r.depth
         && decl.dim != Dim::Buffer
         && decl.extended.is_none();
     if !held {
@@ -1725,14 +1725,15 @@ fn extended_texel(
 }
 
 /// Whether an image of `decl` may hold a 4:2:2 texture's bytes (`super::chroma`): a `float` 2D
-/// sampled colour image, not an array, multisampled, or a slot's raw extended-range variant.
-fn chroma_image(decl: &ImageDecl) -> bool {
+/// sampled image, not an array, multisampled, or a slot's raw extended-range variant, that read `r`
+/// reads as a colour texture.
+fn chroma_image(decl: &ImageDecl, r: &Read) -> bool {
     decl.usage == ImageUsage::Sampled
         && decl.texel == TexelClass::Float
         && decl.dim == Dim::D2
         && !decl.arrayed
         && !decl.multisampled
-        && !decl.depth
+        && !r.depth
         && decl.extended.is_none()
 }
 
@@ -1942,7 +1943,7 @@ fn read_as<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> B
     });
     // A 4:2:2 texture's texel: its bytes decoded as Metal reads them, where the function decodes
     // its texture (`super::chroma`).
-    let texel = match sampled && !volume && sample.is_none() && chroma_image(&decl) {
+    let texel = match sampled && !volume && sample.is_none() && chroma_image(&decl, r) {
         true => {
             let bound = match r.image {
                 ImageRef::Slot(index) => super::chroma::Bound::Slot(index),
@@ -2335,7 +2336,19 @@ fn query(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, q: &QueryOp) -> BRes
     // slot's first level view, a sampled image's level 0.
     let storage = decl_of(cx, &q.image).is_some_and(|d| d.usage == ImageUsage::Storage);
     let Loaded { decl, img, .. } = image(cx, fb, &q.image, None)?;
-    query_value(cx, fb, q, (&decl, img, storage))
+    let own = query_value(cx, fb, q, (&decl, img, storage))?;
+    match (q.either, &q.image) {
+        (true, &ImageRef::Heap { group, handle }) => {
+            let planned = cx.plan.families.texture.heap.get(&group);
+            let Some(sampled) = planned.and_then(|h| h.levels) else {
+                return Err(cx.fail("a heap texture's sampled view is unplanned"));
+            };
+            let element = heap_element_of(cx, fb, sampled, handle)?;
+            let other = query_value(cx, fb, q, (&element.decl, element.img, false))?;
+            fb.glsl(GlslOp::UMax, &[own, other])
+        }
+        _ => Ok(own),
+    }
 }
 
 /// The value of query `q` of image `img` of `decl` (a storage image's where `storage`, its first

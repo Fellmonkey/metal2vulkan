@@ -18,12 +18,12 @@ use State::{Clamp, Repeat};
 use Word::{Address, Plain, Sampler, Texture};
 
 /// Every case of this module.
-pub fn all() -> [ShaderPrograms; 33] {
+pub fn all() -> [ShaderPrograms; 37] {
     CASES
 }
 
 /// The cases of this module.
-const CASES: [ShaderPrograms; 33] = [
+const CASES: [ShaderPrograms; 37] = [
     ShaderPrograms {
         name: "shader-argument-buffer-elements",
         rows: elements,
@@ -175,6 +175,26 @@ const CASES: [ShaderPrograms; 33] = [
         allowances: Vec::new,
     },
     ShaderPrograms {
+        name: "handles-of-untyped-buffers",
+        rows: || descriptor_heaps("shader_programs/descriptor_heaps"),
+        allowances: argument_samplers,
+    },
+    ShaderPrograms {
+        name: "handles-of-untyped-buffers-without-optimization",
+        rows: || descriptor_heaps("shader_programs/descriptor_heaps_unoptimized"),
+        allowances: argument_samplers,
+    },
+    ShaderPrograms {
+        name: "textures-read-as-several-types",
+        rows: || several_types("shader_programs/texture_kinds"),
+        allowances: compared_and_samplers,
+    },
+    ShaderPrograms {
+        name: "textures-read-as-several-types-without-optimization",
+        rows: || several_types("shader_programs/texture_kinds_unoptimized"),
+        allowances: compared_and_samplers,
+    },
+    ShaderPrograms {
         name: "handles-passed-to-linked-functions",
         rows: linked_handles,
         allowances: argument_samplers,
@@ -211,6 +231,13 @@ fn both_samplers() -> Vec<Allowance> {
 fn depth_and_samplers() -> Vec<Allowance> {
     let mut notices = both_samplers();
     notices.push(notice_allowance(Degradation::RestrictedDepthUpload.code()));
+    notices
+}
+
+/// The same, and that of a comparison, whose texel Vulkan holds in 0 to 1 alone, as each here is.
+fn compared_and_samplers() -> Vec<Allowance> {
+    let mut notices = depth_and_samplers();
+    notices.push(notice_allowance(Degradation::RestrictedDepthRange.code()));
     notices
 }
 
@@ -749,6 +776,168 @@ fn linked_handles() -> Vec<Row> {
             1,
         ),
         run(&["textures_to_a_linked_function"], &["lh_maps"], 1),
+    ]
+}
+
+/// Handles read out of buffers whose type says nothing of them, at places the run picks: sixteen
+/// textures, three samplers and sixteen structures of both, bound, or named by an argument buffer
+/// or by a buffer of their addresses; textures written, and written and read; and the sizes of
+/// textures of every type.
+fn descriptor_heaps(fixture: &'static str) -> Vec<Row> {
+    let keys = || given(2, [3, 1, 4, 1, 5, 9, 2, 6]);
+    let number = |n: u32| Colour((5 * n + 3) % 16);
+    let edge = |n: u32| [Clamp, Repeat, Clamp][n as usize % 3];
+    let maps = move || Buffer::argument((0..16).map(|n| Texture(number(n))).collect::<Vec<_>>());
+    let edges = move || Buffer::argument([Sampler(edge(0)), Sampler(edge(1)), Sampler(edge(2))]);
+    let items = move || {
+        let item = |n| {
+            [
+                Texture(number(15 - n)),
+                Sampler(edge(n)),
+                Plain(u64::from(n) + 21),
+            ]
+        };
+        Buffer::argument((0..16).flat_map(item).collect::<Vec<_>>())
+    };
+    let run = |entries: &'static [&'static str]| {
+        Row::new(entries[0], fixture, entries, 8).buffers([answer(0, 8, U32), keys()])
+    };
+    let written = (0..16).map(|n| Texture(Written(n % 4)));
+    let updated = [
+        Image::FlatLevels,
+        Image::Sized {
+            of: TextureType::Type2D,
+            read: true,
+            narrow: false,
+        },
+    ];
+    let shapes = |read| {
+        let set = |narrow| {
+            [
+                TextureType::Type1D,
+                TextureType::Type1DArray,
+                TextureType::Type2D,
+                TextureType::Type2DArray,
+                TextureType::Type3D,
+                TextureType::Cube,
+                TextureType::CubeArray,
+                TextureType::TextureBuffer,
+            ]
+            .map(|of| Texture(Image::Sized { of, read, narrow }))
+        };
+        Buffer::argument([set(false), set(true)].concat()).at(1, 0)
+    };
+    let sizes = |entries: &'static [&'static str], read| {
+        Row::new(entries[0], fixture, entries, 8).buffers([
+            answer(0, 8 * 24, U32),
+            keys(),
+            shapes(read),
+        ])
+    };
+    let sized = (0..16).map(|n| match n % 3 {
+        0 => Texture(Square),
+        _ => Texture(Colour(n)),
+    });
+    vec![
+        run(&["a_texture_of_a_heap"]).buffers([maps().at(1, 0)]),
+        run(&["a_texture_of_a_constant_heap"]).buffers([maps().at(1, 0)]),
+        run(&["a_texture_and_a_sampler_of_two_heaps"]).buffers([maps().at(1, 0), edges().at(3, 0)]),
+        run(&["items_of_a_heap"]).buffers([items().at(1, 0)]),
+        run(&["a_texture_among_bytes"]).buffers([maps().at(1, 0)]),
+        // The row's buffers 2, 3 and 4 are the heaps.
+        run(&["heaps_of_an_argument_buffer"]).buffers([
+            maps(),
+            edges(),
+            items(),
+            Buffer::argument([Address(2, 0), Address(3, 0), Address(4, 0), Plain(6)]).at(4, 0),
+        ]),
+        run(&["a_heap_of_heaps"]).buffers([
+            maps(),
+            Buffer::argument([Address(2, 0), Address(2, 48)]).at(5, 0),
+        ]),
+        run(&["textures_kept_of_a_heap"]).buffers([maps().at(1, 0)]),
+        run(&["texels_written_through_a_heap"])
+            .buffers([Buffer::argument(written.collect::<Vec<_>>()).at(1, 0)]),
+        run(&["texels_updated_through_a_heap"])
+            .buffers([Buffer::argument(updated.map(Texture)).at(1, 0)]),
+        run(&["sizes_of_a_heap"]).buffers([Buffer::argument(sized.collect::<Vec<_>>()).at(1, 0)]),
+        sizes(&["sizes_of_written_shapes"], false),
+        sizes(&["sizes_of_updated_shapes"], true),
+    ]
+}
+
+/// Elements of an untyped buffer read as the type their kind names: colour textures, depth textures,
+/// two slices of integers, an integer texture written and read, and addresses; and the sizes of
+/// textures of which some are read alone and some are written alone. And a depth texture
+/// at a colour texture's argument, member or element, compared, and at a depth texture's, gathered as
+/// a colour texture. And members of an argument buffer that hold another kind of thing than they are
+/// declared: a sampler, an address and textures.
+fn several_types(fixture: &'static str) -> Vec<Row> {
+    // A row binds the buffers its kernel reads alone: Metal's validation stops at any other.
+    let bare = |entries: &'static [&'static str]| {
+        Row::new(entries[0], fixture, entries, 8).buffers([answer(0, 8, U32)])
+    };
+    let run = |entries| bare(entries).buffers([given(2, [3, 1, 4, 1, 5, 9, 2, 6])]);
+    // The integers are the row's buffer `words`.
+    let heap = |row: Row, words| {
+        let elements = [
+            Texture(Colour(5)),
+            Texture(Depth),
+            Texture(Image::Stacked),
+            Texture(Image::FlatLevels),
+            Address(words, 0),
+            Texture(Depth),
+            Texture(Colour(6)),
+            Texture(Image::Stacked),
+            Texture(Image::FlatLevels),
+            Address(words, 32),
+        ];
+        row.buffers([
+            Buffer::of(u32s(700..716)),
+            Buffer::argument(elements).at(1, 0),
+        ])
+    };
+    let kinds =
+        |row: Row, words| heap(row, words).buffers([given(3, [0, 1, 2, 3, 4, 1, 0, 2, 3, 4])]);
+    let held = [Plain(0), Texture(Depth), Plain(0), Texture(Depth)];
+    // Textures read alone (kind 0), or updated atomically (2), and textures written alone, in turn.
+    let halves = |entries, kind| {
+        let elements = (0..10).map(|n| match (n & 1, kind) {
+            (0, 0) => Texture(Colour(n)),
+            (0, _) => Texture(Image::Counted),
+            _ => Texture(Written(n)),
+        });
+        run(entries).buffers([
+            Buffer::argument(elements.collect::<Vec<_>>()).at(1, 0),
+            given(3, (0..10).map(|n| [kind, 3][n & 1])),
+        ])
+    };
+    vec![
+        kinds(run(&["kinds_of_a_heap"]), 2),
+        kinds(bare(&["kinds_of_fixed_places"]), 1),
+        kinds(run(&["a_place_read_before_its_kind"]), 2),
+        kinds(run(&["an_address_read_after_a_texture"]), 2),
+        kinds(run(&["a_texture_read_after_an_address"]), 2),
+        halves(&["sizes_beside_writes"], 0),
+        halves(&["sizes_beside_reads"], 0),
+        halves(&["sizes_beside_atomics"], 2),
+        bare(&["a_colour_argument_compared"]).textures([(0, Depth)]),
+        run(&["a_colour_member_compared"]).buffers([Buffer::argument(held).at(1, 0)]),
+        heap(run(&["a_colour_element_compared"]), 2),
+        bare(&["a_depth_argument_gathered_as_colour"]).textures([(0, Depth)]),
+        // The integers are the row's buffer 2.
+        run(&["members_that_hold_another_kind"]).buffers([
+            Buffer::of(u32s(700..708)),
+            Buffer::argument([
+                Texture(Colour(5)),
+                Sampler(Repeat),
+                Address(2, 0),
+                Texture(Colour(9)),
+                Texture(Colour(6)),
+                Texture(Depth),
+            ])
+            .at(1, 0),
+        ]),
     ]
 }
 

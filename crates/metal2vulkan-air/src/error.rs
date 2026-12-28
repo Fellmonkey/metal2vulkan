@@ -693,7 +693,8 @@ pub enum Feature {
         /// What of the record is refused.
         form: InstructionForm,
     },
-    /// A type outside the typed model.
+    /// A type outside the typed model, or an operation on an integer of more than 64 bits that
+    /// canonicalization has no 32-bit words for (a product, a run-time shift).
     Type {
         /// The type block's record code.
         code: u32,
@@ -822,6 +823,17 @@ pub enum Feature {
     DualSourceBlending,
     /// Barycentric coordinates.
     Barycentrics,
+    /// A fragment input read at each of its triangle's vertices (Metal 4's `vertex_value<T>`,
+    /// `air.vertex_value`). Metal's feature set tables give "Access to pre-raster per-vertex
+    /// values" from the Apple10 family on; below it Metal defines no answer, and an M3 Max under
+    /// macOS 27.0.1, of the Apple9 family, compiles the function and reads other words. The
+    /// translation refuses it on every device (`Needs::NotImplemented`).
+    PerVertexValues,
+    /// An atomic of a `texturecube` or a `texturecube_array` (`air.atomic_<op>_texture_cube*`),
+    /// which Metal's feature set tables give from the Apple10 family on ("Atomics on cube map and
+    /// cube map array textures"). The translation refuses it on every device
+    /// (`Needs::NotImplemented`).
+    CubeAtomics,
     /// Stencil export.
     StencilExport,
     /// Per-sample shading.

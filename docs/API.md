@@ -228,7 +228,14 @@ the runtime's, the command line's, the compile worker's and every validation too
   with every level reached) at the texel's centre and the read's level, its operands tested in the
   shader ([RESOURCE-ID.md](RESOURCE-ID.md)). An argument buffer's texture is the element at the
   index of the `gpuResourceID` its member holds, with no handle table, so a slot and a member of one
-  class index one array. No variant is chosen there: a
+  class index one array. A handle need lie in no member the metadata names, nor in one it declares
+  of the handle's kind: the 8 bytes a function reads as one are its ID wherever they lie (an untyped
+  or a plain buffer cast to an array of textures or of structures of them, at an index the run
+  picks, through a pointer it reads or makes from an integer), and the operations on it say whether
+  it is a sampled or a storage image. A query of its size says neither, and the handle may be
+  another texture's where the function writes or samples through it, so the size is the greater of
+  both elements' answers, of which the one the texture does not own is null and answers 0. No
+  variant is chosen there: a
   texture reads through the plain form whatever texture its ID names, its `float` or `half` reads
   take the device's sRGB decode with `PrecisionNote::SrgbTexelDecode`, and no texture is sparse
   (the runtime makes none). A `BGR10_XR` or `BGRA10_XR` texture is held in the
@@ -676,6 +683,12 @@ for info in sampling.functions() {
   (module `reflection`). It is `None` for a metallib function whose library carries no reflection,
   where Metal answers nil. An argument whose Metal answer was not measured is
   `Unsupported(Feature::Reflection)`.
+- A buffer whose type AIR does not name, as Apple's OpenGL front end leaves them, answers
+  everything else that is stated of it: place, access, use, size, alignment and, where it has them,
+  a structure's members. Its data type is then `DataType::None`, as it is for `void`. Metal gives no
+  answer for such a function. A buffer that states no size either, and a texture or an attribute
+  whose type is not named, are `Unsupported(Feature::Reflection)`; the function translates, and a
+  pipeline is made of it, all the same.
 - A pipeline descriptor's `reflection(&budget)` answers what the `reflection:` out-parameter of
   Metal's creation call does.
 - A struct that points to its own type, or to one that leads back to it (a list, a tree), answers
@@ -1595,6 +1608,11 @@ evaluation stage, and the fragment stage. It draws patches only (`drawPatches:` 
 indirect and indexed forms), with the factors from a tessellation factor buffer. The device's tessellator
 orders the triangles (`PrecisionNote::TessellationTriangleOrder` where it is not Apple's).
 
+Its SIMD-group and quad-group functions run as a vertex function's do
+(`PrecisionNote::VertexSimdgroupGrouping`), in the subgroups of the evaluation stage. A device
+whose `subgroupSupportedStages` does not list that stage refuses a function that uses one, naming
+`VkProperty::SubgroupEvaluationStage`.
+
 A device without `tessellationShader` refuses the function (`Unsupported{Tessellation}`, naming
 the feature). A fragment function's `[[primitive_id]]` behind it is the patch's position in its
 draw, which the evaluation stage writes to a flat varying the fragment stage reads
@@ -2100,7 +2118,7 @@ match floor.compile_function(&min_lod, &LoweringInputs::new(), &Budget::standard
 
 | Variant | Means | Retry |
 |---|---|---|
-| `Unsupported` | The device cannot run this exactly. `feature` names the Metal feature, `needs` what would change it, and `cause`, where the feature covers more than one cause, the structure the translator met (`Cause::Access` names an access's: `AccessCause::PointerStore`, `AccessCause::UnderAligned`, ...; `Cause::Arith` the instruction that supplies an aggregate holding a pointer, or a value past the bounds on an aggregate: `ArithCause::PointerAggregateSelect`, `ArithCause::PointerAggregateLoad`, `ArithCause::PointerAggregateParameter`, `ArithCause::PointerAggregateOther` or `ArithCause::AggregateSize`; `Cause::Tessellation` a tessellation input's: `TessellationCause::UncountedPatch`, `TessellationCause::SimdGroup`, ...; `Cause::Imageblocks` an imageblock's: `ImageblockCause::TwoImageblocks`, `ImageblockCause::DataOperands`, ...; `Cause::Identity` the form the identity domains do not lower: `IdentityCause::StorageTextureFormat`, `IdentityCause::TextureState`, ...; `Cause::StageIo` a stage input's or output's: `StageIoCause::AttributeClass`, `StageIoCause::BuiltinType`, ...; `Cause::UnmatchedVarying` how a fragment input differs from what its vertex or mesh function writes: `VaryingCause::KeyUnwritten`, `VaryingCause::NumericClass`, `VaryingCause::BitWidth` or `VaryingCause::ComponentCount`; `Cause::ArgumentBuffer` the structure an argument buffer's texture or sampler handle met: `ArgumentBufferCause::StaticAndHeap`, `ArgumentBufferCause::MemberOffset`, ..., and `ArgumentBufferCause::HeapFeatures` with the capabilities the device lacks); its `Display` prints the cause after the feature | No |
+| `Unsupported` | The device cannot run this exactly. `feature` names the Metal feature, `needs` what would change it, and `cause`, where the feature covers more than one cause, the structure the translator met (`Cause::Access` names an access's: `AccessCause::PointerStore`, `AccessCause::UnderAligned`, ...; `Cause::Arith` the instruction that supplies an aggregate holding a pointer, or a value past the bounds on an aggregate: `ArithCause::PointerAggregateSelect`, `ArithCause::PointerAggregateLoad`, `ArithCause::PointerAggregateParameter`, `ArithCause::PointerAggregateOther` or `ArithCause::AggregateSize`; `Cause::Tessellation` a tessellation input's: `TessellationCause::UncountedPatch`, `TessellationCause::Builtin`, ...; `Cause::Imageblocks` an imageblock's: `ImageblockCause::TwoImageblocks`, `ImageblockCause::DataOperands`, ...; `Cause::Identity` the form the identity domains do not lower: `IdentityCause::StorageTextureFormat`, `IdentityCause::TextureState`, ...; `Cause::StageIo` a stage input's or output's: `StageIoCause::AttributeClass`, `StageIoCause::BuiltinType`, ...; `Cause::UnmatchedVarying` how a fragment input differs from what its vertex or mesh function writes: `VaryingCause::KeyUnwritten`, `VaryingCause::NumericClass`, `VaryingCause::BitWidth` or `VaryingCause::ComponentCount`; `Cause::ArgumentBuffer` the structure an argument buffer's texture or sampler handle met: `ArgumentBufferCause::StaticAndHeap`, `ArgumentBufferCause::MemberOffset`, ..., and `ArgumentBufferCause::HeapFeatures` with the capabilities the device lacks); its `Display` prints the cause after the feature | No |
 | `NeedsInput` | The compile needs a pipeline input you did not supply | After supplying it |
 | `InvalidInput` | The AIR or container is malformed | No |
 | `InvalidDescriptor` | The descriptor is invalid as Metal would refuse it, or names a missing entry | No |
@@ -3147,8 +3165,9 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
   fragment stage states one subgroup size, 4: thirteen discard shapes all answer the survivors,
   where Metal's answer counts the dropped quads in four of them.
 - `metal2vulkan-degrade-vertex-simdgroup-grouping` (precision).
-  `PrecisionNote::VertexSimdgroupGrouping`: A vertex function runs a simdgroup or quad operation
-  (a reduction, scan, vote, ballot, shuffle, broadcast or AGX multiply-add), on every device.
+  `PrecisionNote::VertexSimdgroupGrouping`: A vertex function, a post-tessellation
+  one included, runs a simdgroup or quad operation (a reduction, scan, vote, ballot, shuffle,
+  broadcast or AGX multiply-add), on every device.
   Metal's shading language defines its SIMD-group and quad-group functions for kernel and
   fragment functions (MSL 4.1 sections 6.10.2 and 6.10.3); in a vertex function the groups are the
   device's own. The operation runs over the vertices the device packs into a subgroup, in its
@@ -4228,8 +4247,8 @@ named states the rule in full.
   README, Render encoders). A draw whose vertex, object or mesh function reads the attachment is
   ordered so too: the runtime pays the barrier before it by ending the rendering around one global
   barrier, as no barrier inside a rendering reaches a stage before the fragments'
-  (`VUID-vkCmdPipelineBarrier2-srcStageMask-09556`). The conformance cases `pass-start-barrier-*`
-  keep the M3 Max's texels and take the Mac2 answer as the one other.
+  (`VUID-vkCmdPipelineBarrier2-srcStageMask-09556`). No conformance case holds the order, as no
+  Apple GPU has such a barrier; the runtime's device tests do.
 - **A draw that reads its own pass's color attachment with no barrier reads, at the pass's first
   such draw, what the load and the draws before it rendered**: the runtime orders them ahead of
   that draw (the runtime's README, Render encoders). Metal defines no answer here, and the Macs
@@ -4410,21 +4429,28 @@ named states the rule in full.
   the Metal Shading Language specification do not declare, and no family, feature set or property
   tells a program about it. Metal makes a sampler state of it on every Mac measured, and what a
   sample through it reads is the Mac's: an Apple M3 Max (macOS 27.0.1) filters it over a footprint
-  wider than one texel, the answer the conformance case `sampler-cubic-filter` records; a Radeon
-  Pro 5300M and an Intel UHD Graphics 630 (macOS 26.7.1) read the nearest texel, read once with
-  that case's inputs and held in no recording. The runtime makes the state and
-  filters it as nearest on every device, the x86 Macs' answer: its device sampler and its sampler
-  word are the nearest filter's (`SamplerMinMagFilter::Cubic`). A guest's raw 2 reaches the
+  wider than one texel; a Radeon Pro 5300M and an Intel UHD Graphics 630 (macOS 26.7.1) read the
+  nearest texel. No conformance case compares a value no document declares. The runtime makes the
+  state and filters it as nearest on every device, the x86 Macs' answer: its device sampler and its
+  sampler word are the nearest filter's (`SamplerMinMagFilter::Cubic`). A guest's raw 2 reaches the
   runtime as that variant. A constexpr sampler of `filter::bicubic` is another path, sampled
   through Metal's bicubic filter (section 1, `PushField::BicubicTexels`).
 - **A constexpr sampler's own `bias(value)` is added to the level of every sample.** The Metal
   Shading Language specification (version 4.1, the table of sampler states) calls it "the
   level-of-detail (LOD) bias to apply before sampling", and Apple's feature set tables list
-  "Sampler LOD bias" from the Apple10 family on. An Apple M3 Max, of the family before, makes the
-  pipeline and adds nothing: it reads the level the sample has without the bias, which the
-  conformance cases `biases-beside-a-samplers-own` and `sampler-bias-past-fifteen` record. The
-  translator adds the bias on every device. A sampler state's `lodBias` is another path, which the
-  runtime samples without (`metal2vulkan-degrade-capped-lod-bias`).
+  "Sampler LOD bias" from the Apple10 family on. An Apple M3 Max, of the family before, was seen to
+  make the pipeline and add nothing, which is no answer of Metal's. The translator adds the bias on
+  every device, and the runtime's device tests hold the level.
+- **A sampler state's `lodBias` is ignored.** It is the same row of Apple's tables, from the Apple10
+  family on, and the runtime answers as an Apple9 GPU, which has no bias. Without Metal's validation
+  layer an M3 Max (macOS 27.0.1) was seen to do the same: biases of 0.5, 1 and 2, and one of -1
+  under a `lodMinClamp` of 1, moved no sample's level. The translator adds a state's bias where the
+  consumer asks for it (`metal2vulkan-degrade-capped-lod-bias`).
+- **A sampler state's `reductionMode` is read as the weighted average.** Apple's tables give
+  "Sampler minimum and maximum reduction" from the Apple10 family on. Metal's validation layer
+  refuses such a state on an M3 Max ("Use of minimum or maximum reductionMode requires device
+  support"); without the layer that Mac (macOS 27.0.1) was seen to filter it as the weighted average,
+  as the runtime does.
 
 **Linked functions**
 
@@ -4767,17 +4793,16 @@ named states the rule in full.
 
 **Thread memory**
 
-- **An index past the end of an array field of a local struct does not reach its neighbouring
-  fields; undefined in MSL.** Where a function indexes an array of its own thread-space variable
-  (a field of a struct, or the whole variable) at an index only the run knows, through a
-  `getelementptr` whose run-time index steps over that array's elements and whose address is
-  only loaded from or stored to, the translator takes the access to stay inside the array, as the
-  Metal Shading Language leaves an index past an array's end undefined. So a struct that holds
-  such an array beside pointers or texture and sampler handles keeps them apart from it, and is
-  translated where it was refused. A read past the end reads zero and a write is dropped, in the
-  private arena as in a variable of its own, as an access past a private array is: the access
-  reaches no word, the array's own or another's. Metal's own access past the end reaches whatever
-  bytes follow the array: a neighbouring field or another variable.
+- **An index past the end of a local array of pointers or handles reads null and writes nothing;
+  undefined in MSL.** Where a function indexes such an array of its own thread-space variable (a
+  field of a struct, or the whole variable) at an index only the run knows, through a
+  `getelementptr` whose run-time index steps over that array's elements and whose address is only
+  loaded from or stored to, the translator takes the access to stay inside the array, as the Metal
+  Shading Language leaves an index past an array's end undefined, and so keeps the array apart from
+  the struct's other fields. Metal's own access past the end reaches whatever bytes follow the
+  array. An index into an array of data may lead past it, as a walk of a structure's bytes through a
+  `char` pointer does: it reaches the field its offset names, as in Metal's memory, a pointer's or
+  a handle's own bytes among them.
 
 **Threadgroup memory**
 

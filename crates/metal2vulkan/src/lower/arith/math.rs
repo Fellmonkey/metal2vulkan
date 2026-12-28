@@ -31,7 +31,9 @@ use crate::lower::arith::legal::{FloatFmt, Form, Held};
 use crate::lower::arith::libm::{self, Lib};
 use crate::lower::arith::nan::{self, NanTest};
 use crate::lower::arith::narrow::{self, u32_form};
-use crate::lower::arith::ops::{float_ty, fsplat, literals, mask, ones, sext, splat, ty, CastKind};
+use crate::lower::arith::ops::{
+    float_ty, fsplat, literals, mask, ones, sext, shift_left, splat, ty, CastKind,
+};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, TypeRule};
 use crate::spirv::ids::Value;
@@ -414,7 +416,7 @@ fn funnel_left(
 ) -> BResult<Value> {
     let n1 = splat(fb, f, u64::from(f.bits()) - 1)?;
     let one = splat(fb, f, 1)?;
-    let hi = bin(fb, BinOp::ShiftLeftLogical, x, s)?;
+    let hi = shift_left(fb, f, x, s)?;
     let y1 = bin(fb, BinOp::ShiftRightLogical, y, one)?;
     let rest = bin(fb, BinOp::ISub, n1, s)?;
     let lo = bin(fb, BinOp::ShiftRightLogical, y1, rest)?;
@@ -586,11 +588,14 @@ pub fn int_fn(fb: &mut FunctionBuilder<'_>, op: IntFn, f: Form, args: &[Value]) 
             }
         }
         IntFn::SubSat(Sign::Unsigned) => {
+            // `b > a ? 0 : a - b`, and that with the comparison any other way round, is a saturating
+            // difference to Mesa's compilers. The one for Intel's GPUs (`brw_lower_sub_sat`, up to
+            // Mesa 26.3.3 at least) writes a comparison of its own for it at 16 and 32 lanes, which
+            // takes the flag of a condition worked out before it and read behind it: the choice or
+            // the branch then goes by `a > b`. No rule of theirs makes one of a maximum.
             let b = arg(args, 1)?;
-            let under = bin(fb, BinOp::UGreaterThan, b, a)?;
-            let d = bin(fb, BinOp::ISub, a, b)?;
-            let z = splat(fb, f, 0)?;
-            fb.select(under, z, d)
+            let larger = glsl(fb, GlslOp::UMax, &[a, b])?;
+            bin(fb, BinOp::ISub, larger, b)
         }
         IntFn::AddSat(Sign::Signed) | IntFn::SubSat(Sign::Signed) if f.legalized() => {
             // Each operand keyed: its zero-extended bits with bit N - 1 flipped, its value plus
@@ -936,7 +941,7 @@ fn insert_bits64(
     let m = bin(fb, BinOp::ShiftLeftLogical, m, o)?;
     let keep = fb.unary(UnOp::Not, m)?;
     let keep = bin(fb, BinOp::BitwiseAnd, x, keep)?;
-    let ins = bin(fb, BinOp::ShiftLeftLogical, y, o)?;
+    let ins = shift_left(fb, f, y, o)?;
     let ins = bin(fb, BinOp::BitwiseAnd, ins, m)?;
     let r = bin(fb, BinOp::BitwiseOr, keep, ins)?;
     mask(fb, f, r)

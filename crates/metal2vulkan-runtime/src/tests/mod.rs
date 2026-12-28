@@ -29,6 +29,7 @@ mod border;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod budget;
 mod buffer_accesses;
+mod buffer_blocks;
 mod buffer_makes;
 mod cache;
 mod capture_replay;
@@ -72,6 +73,8 @@ mod depth_stencil_route;
 mod depth_zeros;
 mod device;
 mod device_dma_buf;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod differences_held_at_zero;
 mod disjoint_overs;
 mod dispatch_tiles;
 mod dma_buf_modifier;
@@ -149,6 +152,8 @@ mod instances;
 mod interleave;
 mod interpolation;
 mod interpolation_exact;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod joins_left_empty;
 mod kept;
 mod kept_alpha;
 mod kept_libraries;
@@ -157,6 +162,7 @@ mod kernel_variants;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod kernels;
 mod large;
+mod large_overs;
 mod last_used;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod late_ends;
@@ -166,6 +172,7 @@ mod layer_reads;
 mod layered;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod layouts;
+mod level_queries;
 mod library_parts;
 mod line_bytes;
 mod line_first_draw;
@@ -308,6 +315,7 @@ mod rows_attend;
 mod sample_interpolation;
 mod sample_positions;
 mod sampler;
+mod sampler_biases;
 mod sampling;
 mod set_pools;
 mod set_reuse;
@@ -348,6 +356,7 @@ mod surface_modifiers;
 mod suspend;
 mod swizzle;
 mod take_split;
+mod target_barriers;
 mod texture;
 mod texture_accesses;
 mod texture_buffer_views;
@@ -371,6 +380,7 @@ mod unattached_colors;
 mod unfreed;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod unit_waits;
+mod unnamed_types;
 mod unrasterized_any_pass;
 mod unsubmitted;
 mod upload;
@@ -383,11 +393,15 @@ mod view;
 mod view_loop_reads;
 mod viewports;
 mod visibility;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod walked_structures;
 mod wg_lattice;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod whole_copy_in;
 mod whole_surfaces;
 mod wide_lines;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod widened_shifts;
 mod word_sums;
 mod word_targets;
 mod write_after_read;

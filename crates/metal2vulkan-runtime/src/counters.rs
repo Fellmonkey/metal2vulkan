@@ -3483,6 +3483,20 @@ counted! {
     /// copies in [`over`](Self::over) of [`OverCause::HostMemoryRestore`]. No
     /// Metal counterpart: Metal's texture over a no-copy buffer is its bytes, with no move.
     textures_in_place_over_imports: u64 = TexturesInPlaceOverImports,
+    /// Of [`textures_over_compressible_memory`](Self::textures_over_compressible_memory), those on
+    /// a device with no memory type for buffers alone: its device-local, host-visible type is of a
+    /// small heap of its own (a card or a system without resizable BAR), so no Private block of the
+    /// device is kept from the fault. No Metal counterpart.
+    textures_over_compressible_no_type: u64 = TexturesOverCompressibleNoType,
+    /// Of [`textures_over_compressible_memory`](Self::textures_over_compressible_memory), and not of
+    /// [`textures_over_compressible_no_type`](Self::textures_over_compressible_no_type), those over
+    /// a buffer placed in a heap ([`Device::new_heap_buffer`](crate::Device::new_heap_buffer)),
+    /// whose block may hold optimal images and so takes the Private type. No Metal counterpart.
+    textures_over_compressible_heap: u64 = TexturesOverCompressibleHeap,
+    /// Of [`textures_over_compressible_memory`](Self::textures_over_compressible_memory), the rest:
+    /// over a buffer in a Private block taken without the word for buffers alone
+    /// ([`Device::take_block`](crate::Device::take_block)). No Metal counterpart.
+    textures_over_compressible_block: u64 = TexturesOverCompressibleBlock,
     /// Contents lowered for a 4:2:2 texture (`GBGR422`, `BGRG422`): a compute or render state's
     /// content made at the first dispatch or draw that binds one at a slot its functions read, or
     /// that may reach one through a handle while one lives on the device
@@ -4051,6 +4065,21 @@ impl Metrics {
     pub const fn over(&self, cause: OverCause) -> OverCopies {
         self.over_by_cause[cause.index()]
     }
+
+    /// Textures over a buffer made in place in Private memory that the device's driver may keep
+    /// compressed under the image and not under the buffer, or the other way, each counted at its
+    /// making: their texels may read scrambled. Counted only where the driver-bug row
+    /// [`DriverBug::AliasCompression`](crate::floor::DriverBug::AliasCompression) applies, 0 on every other
+    /// device, each under one cause, the first that holds, in this order:
+    /// [`textures_over_compressible_no_type`](Self::textures_over_compressible_no_type),
+    /// [`textures_over_compressible_heap`](Self::textures_over_compressible_heap) and
+    /// [`textures_over_compressible_block`](Self::textures_over_compressible_block), whose sum it
+    /// is.
+    pub const fn textures_over_compressible_memory(&self) -> u64 {
+        self.textures_over_compressible_no_type
+            + self.textures_over_compressible_heap
+            + self.textures_over_compressible_block
+    }
 }
 
 /// No Metal counterpart: the calls of one part of the consumer's takes, buffer makes and texture
@@ -4463,18 +4492,19 @@ counted! {
     /// results: a command buffer takes them as its encoders set `Boolean` and `Counting` modes,
     /// and gives them back as it retires; at most 16 are kept free, and the rest destroyed.
     occlusion_pools: u64 = OcclusionPools,
-    /// The device's pools of sets of set 0, each of 256 sets, on a device whose kernels bind
-    /// their buffers as storage buffers there (`Metrics::bound_dispatches`): command buffers
-    /// share them, each taking sets in runs as its dispatches write sets and giving them back as
-    /// it retires. A pool is free once every set taken from it is back; at most 16 are kept free
-    /// besides the one sets are handed out from, and the rest destroyed.
+    /// The device's pools of sets of set 0, each of sets of one size (4, 8, 16 or 31 buffer slots)
+    /// and of 1,024 slots in all, on a device whose kernels bind their buffers as storage buffers
+    /// there (`Metrics::bound_dispatches`): command buffers share them, each taking sets in runs as
+    /// its dispatches write sets and giving them back as it retires. A pool is free once every set
+    /// taken from it is back; besides the ones sets are handed out from, one of each size, those
+    /// free for less than a second are kept, at most 64, and 16 of any age; the rest are destroyed
+    /// as later work retires, or once the device is quiet.
     buffer_set_pools: u64 = BufferSetPools,
     /// The device's pools of sets of set 3, the input attachments, each of 256 sets, on a device
     /// without the attachment feedback loop (`Metrics::attachment_in_place_reads`): command
     /// buffers share them as they share set 0's ([`buffer_set_pools`](Self::buffer_set_pools)),
     /// each taking one set for each pass whose draws read a colour attachment in place and giving
-    /// them back as it retires; at most 16 are kept free besides the one sets are handed out from,
-    /// and the rest destroyed.
+    /// them back as it retires; free ones are kept as set 0's are.
     input_set_pools: u64 = InputSetPools,
     /// Set 2, the second-plane array, where it is made: 1 from the first texture of a format
     /// Metal holds in two planes to the device's drop, 0 before (`DeviceProfile::second_planes`

@@ -167,6 +167,7 @@ mod global_builtin;
 mod group_copy;
 mod handle_choices;
 mod handle_fields;
+mod handle_loads;
 mod handle_words;
 mod inline;
 mod interface;
@@ -211,6 +212,7 @@ mod table_copy;
 mod tests;
 mod unroll;
 mod vector_data;
+mod wide_integers;
 mod wide_switch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -614,6 +616,9 @@ pub fn specialize_dynamic(
             None => None,
         };
         erase_functions(&mut parts, reached.as_deref(), &emap, m)?;
+        // Integers of more than 64 bits as the 32-bit words they stand for, before any pass reads a
+        // body.
+        wide_integers::narrowed(&mut parts, reached.as_deref(), m)?;
         // Each called function's own thread memory read as values, and its choices among constant
         // loads as one load, before its calls copy it.
         read_values(&mut parts, reached.as_deref(), func, m)
@@ -625,13 +630,14 @@ pub fn specialize_dynamic(
     // or, where that is not enough, keeps those with many callers as one body each.
     if recursion.is_none() && matches!(ep.stage, Stage::Kernel { .. }) {
         scoped(m, |m, held| {
-            if share::reads_immediates(&parts.funcs, &parts.types, func, m, held)? {
+            if share::reads_immediates(&parts.funcs, (&parts.types, &parts.consts), func, m, held)?
+            {
                 read_own(&mut parts, func, &mut None, m, held)?;
             }
             merge::merge(&mut parts, &stubs, func, m, held)
         })?;
         recursion = scoped(m, |m, held| {
-            let shared = share::choose(&parts.funcs, &parts.types, func, m, held)?;
+            let shared = share::choose(&parts.funcs, (&parts.types, &parts.consts), func, m, held)?;
             shared
                 .map(|(shared, deep)| {
                     let shared = (shared.as_slice(), deep);
@@ -975,6 +981,8 @@ pub fn specialize_dynamic(
     }
     // An element `k % n` whose quotient is part of another index is read at the remainder.
     folded_remainders::expand(&mut parts, func, m)?;
+    // A load a texture operation and an access both take is one of each.
+    handle_loads::expand(&mut parts, func, m)?;
     // A texture or sampler moved as the integer of its bits is moved as the pointer it is.
     let types = entry_params(&parts, func)?;
     let bound = ep.params.iter().chain(&absent);
@@ -1605,7 +1613,7 @@ fn control_points(ep: &EntryPoint) -> Vec<(u32, FuncId)> {
         .iter()
         .filter_map(|p| match &p.role {
             ParamRole::PatchInput(PatchInput::ControlPoints { function, .. }) => {
-                Some((p.param, *function))
+                function.map(|f| (p.param, f))
             }
             _ => None,
         })
@@ -1621,13 +1629,8 @@ fn remap_control_points(ep: &mut EntryPoint, fmap: &[Option<FuncId>]) {
         let ParamRole::PatchInput(PatchInput::ControlPoints { function, .. }) = &mut p.role else {
             return true;
         };
-        match fmap.get(function.index()).copied().flatten() {
-            Some(f) => {
-                *function = f;
-                true
-            }
-            None => false,
-        }
+        *function = function.and_then(|f| fmap.get(f.index()).copied().flatten());
+        function.is_some()
     });
 }
 

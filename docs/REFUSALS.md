@@ -28,12 +28,12 @@ Each refusal a Metal program can reach and Metal does not make itself has a line
 
 | Kind | Variants | With a site | Reach system | Reach app | Reach rare | Reach none | Unassessed |
 |---|---|---|---|---|---|---|---|
-| Translator and front-end refusals | 99 | 99 | 7 | 17 | 53 | 22 | 0 |
+| Translator and front-end refusals | 101 | 101 | 7 | 17 | 55 | 22 | 0 |
 | Translation caps | 13 | 13 | 0 | 0 | 6 | 7 | 0 |
 | Rate maps the compile layer does not compile | 5 | 5 | 0 | 0 | 4 | 1 | 0 |
 | The translation deadline | 1 | 1 | 0 | 0 | 0 | 1 | 0 |
 | Devices below the runtime's floor | 7 | 7 | 0 | 0 | 0 | 0 | 0 |
-| The runtime's `Refusal` | 126 | 126 | 0 | 0 | 0 | 0 | 0 |
+| The runtime's `Refusal` | 127 | 127 | 0 | 0 | 0 | 0 | 0 |
 | The runtime's `Limit` | 28 | 28 | 0 | 0 | 0 | 0 | 0 |
 | The runtime's `Gap` | 25 | 25 | 0 | 0 | 0 | 0 | 0 |
 
@@ -41,12 +41,12 @@ Each refusal a Metal program can reach and Metal does not make itself has a line
 
 | Kind | `metal-measured` | `metal-documented` | `metal-takes` | `device` | `ours` | `unknown` | `delegated` | `-` |
 |---|---|---|---|---|---|---|---|---|
-| Translator and front-end refusals | 0 | 0 | 1 | 39 | 59 | 0 | 0 | 0 |
+| Translator and front-end refusals | 0 | 0 | 1 | 39 | 61 | 0 | 0 | 0 |
 | Translation caps | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 0 |
 | Rate maps the compile layer does not compile | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 |
 | The translation deadline | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
 | Devices below the runtime's floor | 0 | 0 | 0 | 7 | 0 | 0 | 0 | 0 |
-| The runtime's `Refusal` | 41 | 31 | 0 | 0 | 54 | 0 | 0 | 0 |
+| The runtime's `Refusal` | 41 | 31 | 0 | 0 | 55 | 0 | 0 | 0 |
 | The runtime's `Limit` | 0 | 0 | 0 | 20 | 8 | 0 | 0 | 0 |
 | The runtime's `Gap` | 0 | 0 | 0 | 2 | 23 | 0 | 0 | 0 |
 
@@ -59,16 +59,16 @@ Each refusal a Metal program can reach and Metal does not make itself has a line
 | `AddressSpace` | An LLVM address space the typed model does not define (it defines AIR's `thread` 0 through `threadgroup_imageblock` 4, `object_data` 6, the mesh... | every device (not implemented) | `ours` | 2: `crates/metal2vulkan-air/src/ir/types.rs (from_raw)`, `crates/metal2vulkan/src/memory/plan.rs (reprs)` | `none`: Apple's AGX library address spaces |
 | `ModuleRecord` | A module-level record outside the accepted subset (alias, ifunc, comdat, …) | every device (not implemented) | `ours` | via a helper: 3: `crates/metal2vulkan-air/src/bitcode/module.rs (function)`, `crates/metal2vulkan-air/src/bitcode/module.rs (global)` (+1) | `none`: LLVM constructs AIR does not emit |
 | `Instruction` | An instruction record outside the closed instruction set, or of a form the typed model has not | every device (not implemented) | `ours` | via a helper: 1: `crates/metal2vulkan-air/src/bitcode/function.rs (refused)` | `none`: LLVM instructions AIR does not emit |
-| `Type` | A type outside the typed model | every device (not implemented) | `ours` | via a helper: 3: `crates/metal2vulkan-air/src/bitcode/types.rs (decode, 3 sites)` | `none`: LLVM types AIR does not emit |
+| `Type` | A type outside the typed model, or an operation on an integer of more than 64 bits that canonicalization has no 32-bit words for (a product, a... | every device (not implemented) | `ours` | 1: `crates/metal2vulkan-air/src/canon/wide_integers.rs (refused)` | `none`: LLVM types AIR does not emit, and an operation on an integer of more than 64 bits outside those its compiler was seen to write |
 | `CallingConvention` | A calling convention other than AIR's | every device (not implemented) | `ours` | via a helper: 2: `crates/metal2vulkan-air/src/bitcode/function.rs (call)`, `crates/metal2vulkan-air/src/bitcode/module.rs (function)` | `none`: LLVM calling conventions AIR does not use |
-| `UnknownIntrinsic` | An intrinsic outside the closed set | every device (not implemented) | `ours` | 2: `crates/metal2vulkan-air/src/canon/mod.rs (post_check)`, `crates/metal2vulkan/src/lower/select.rs (route)` | `rare`: AIR from a newer compiler (macOS 27 AIR 2.9) |
+| `UnknownIntrinsic` | An intrinsic outside the closed set | every device (not implemented) | `ours` | 2: `crates/metal2vulkan-air/src/canon/mod.rs (post_check)`, `crates/metal2vulkan/src/lower/select.rs (route)` | `rare`: AIR from a newer compiler (macOS 27 AIR 2.9); atomic functions of a cube texture (Metal: Apple10 GPUs and later) |
 | `AgxUnmodeled` | An AGX intrinsic whose semantics are not modeled | every device (not implemented) | `ours` | 1: `crates/metal2vulkan/src/lower/simd/agx.rs (unmodeled)` | `none`: AGX intrinsics in Apple's own libraries, which no MSL source can name |
 | `StaticInitializer` | A static initializer that cannot be evaluated | every device (not implemented) | `ours` | 1: `crates/metal2vulkan-air/src/canon/static_init.rs (not_evaluable)` | `rare`: a program-scope constant Metal leaves a constructor for, and refuses the function too: one computed from function constants by a maths function, copied from another whole, filled by a loop into a table or, lane by lane without optimization, a vector, or read across members |
 | `Recursion` | Recursion (one variant) | every device (not implemented) | `ours` | 4: `crates/metal2vulkan-air/src/canon/mod.rs (recursion, 2 sites)`, `crates/metal2vulkan-air/src/canon/recursion.rs (dynamic_alloca)` (+1) | `rare`: recursion through visible functions |
 | `DynamicCall` | Indirect calls, function pointers, visible/intersection function tables (one variant) | every device (not implemented) | `ours` | 7: `crates/metal2vulkan-air/src/canon/devirt.rs (record)`, `crates/metal2vulkan-air/src/canon/devirt.rs (site)` (+5) | `none`: a function pointer or a table merged with a data pointer, or a call through a pointer that holds no function, which the language gives no meaning |
 | `InlineAsm` | A call to inline assembly (`asm`) that an entry reaches, other than the empty `asm sideeffect "", ""` decode drops | every device (not implemented) | `ours` | 1: `crates/metal2vulkan-air/src/canon/mod.rs (post_check)` | `none`: inline assembly other than the empty asm("") decode drops, which MSL refuses to compile |
 | `Linking` | Linkage signatures / stitching / dynamic libraries | every device (not implemented) | `ours` | 3: `crates/metal2vulkan-air/src/canon/link.rs (not_implemented)`, `crates/metal2vulkan-air/src/canon/mod.rs (post_check)` (+1) | `rare`: dynamic libraries and linked functions |
-| `SimdWidth` | Simdgroup width 32 is not achievable for this usage, stage, and device | devices without a capability the site computes (`subgroup::width_needs(cx.stage, model.stage(cx.stage))`); devices without a capability the site computes (`width_needs(stage, st)`) | `device` | 2: `crates/metal2vulkan/src/device/subgroup.rs (subgroup_tier)`, `crates/metal2vulkan/src/lower/simd/mod.rs (finish)` | `app`: simdgroup functions on a device whose subgroups cannot run 32 wide for the use |
+| `SimdWidth` | Simdgroup width 32 is not achievable for this usage, stage, and device | devices without a capability the site computes (`subgroup::width_needs(cx.stage, model)`); devices without a capability the site computes (`width_needs(stage, model)`) | `device` | 2: `crates/metal2vulkan/src/device/subgroup.rs (subgroup_tier)`, `crates/metal2vulkan/src/lower/simd/mod.rs (finish)` | `app`: simdgroup functions on a device whose subgroups cannot run 32 wide for the use |
 | `PartialThreadgroups` | A kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`) that the lowering cannot make, its cause named... | every device (not implemented) | `ours` | 1: `crates/metal2vulkan/src/error/mod.rs (partial_threadgroups)` | `app`: a dispatchThreads grid that is not whole threadgroups, of a kernel whose partial-threadgroups variant cannot be made |
 | `ComputeDerivatives` | A derivative outside a fragment function | every device (no Vulkan mechanism); every device (not implemented) | `ours` | 2: `crates/metal2vulkan/src/lower/sync/barrier.rs (select_derivative, 2 sites)` | `none`: derivatives in a kernel, which Metal's compiler refuses in every language version it takes (2.3 to 4.1) |
 | `QuadOperations` | Quad operations in a stage without quad support | devices without VkLimit::MinSubgroupSize | `device` | 1: `crates/metal2vulkan/src/device/subgroup.rs (subgroup_tier)` | `app`: quad shuffles in kernels on devices without quad operations there |
@@ -105,6 +105,8 @@ Each refusal a Metal program can reach and Metal does not make itself has a line
 | `ClipDistance` | Clip or cull distances | devices without VkFeature::ShaderClipDistance | `device` | 1: `crates/metal2vulkan/src/lower/mesh/mod.rs (select)` | `rare`: clip distances on a device without them |
 | `DualSourceBlending` | Dual-source blending | devices without VkFeature::DualSrcBlend | `device` | 2: `crates/metal2vulkan/src/metal/state.rs (blend_factor)`, `crates/metal2vulkan/src/pipeline/rotated_blend.rs (solve)` | `rare`: dual-source blending on a device without it |
 | `Barycentrics` | Barycentric coordinates | devices without VkFeature::FragmentShaderBarycentric | `device` | 2: `crates/metal2vulkan/src/device/metal.rs (unsupported_features)`, `crates/metal2vulkan/src/lower/stage_io/plan.rs (param)` | `rare`: barycentric coordinates |
+| `PerVertexValues` | A fragment input read at each of its triangle's vertices (Metal 4's `vertex_value<T>`, `air.vertex_value`) | every device (not implemented) | `ours` | 1: `crates/metal2vulkan-air/src/abi/args.rs (attrs)` | `rare`: fragment inputs read at each vertex (Metal: Apple10 GPUs and later) |
+| `CubeAtomics` | An atomic of a `texturecube` or a `texturecube_array` (`air.atomic_<op>_texture_cube*`), which Metal's feature set tables give from the Apple10... | every device (not implemented) | `ours` | via a helper: 1: `crates/metal2vulkan-air/src/intrinsics/mod.rs (undecoded_feature)` | `rare`: atomics on cube maps (Metal: Apple10 GPUs and later) |
 | `StencilExport` | Stencil export | devices without VkExtension::ExtShaderStencilExport | `device` | 1: `crates/metal2vulkan/src/lower/stage_io/plan.rs (stencil_export_refused)` | `rare`: stencil from the shader |
 | `SampleRateShading` | Per-sample shading | devices without VkFeature::SampleRateShading; devices without a capability the site computes (`needs`); every device (not implemented) | `ours` | 3: `crates/metal2vulkan/src/pipeline/link/graphics.rs (sample_invocations, 3 sites)` | `rare`: per-sample shading |
 | `PullModelInterpolation` | Metal's pull-model interpolation (`interpolant` fragment inputs and their `interpolate_at_center`, `_centroid`, `_sample` and `_offset` functions)... | devices short of a Vulkan property the site names; devices without VkProperty::InterpolateAtOffsetCentered; devices without a capability the site computes (`lacks`); every device (not implemented) | `ours` | 5: `crates/metal2vulkan/src/lower/fragment/interpolate.rs (select, 2 sites)`, `crates/metal2vulkan/src/lower/stage_io/plan.rs (interpolant)` (+2) | `rare`: interpolant inputs read at the centroid, a sample or an offset |
@@ -211,6 +213,7 @@ Each refusal a Metal program can reach and Metal does not make itself has a line
 | `PlacedAlignment` | An indirect command buffer or a visible function table placed at an offset that is not a multiple of the alignment its size call answers... | every device (a public call's own check of its arguments) | `ours`: the runtime's placement rule, a heap buffer's | 1: `crates/metal2vulkan-runtime/src/buffer.rs (object_place)` | `-` |
 | `IndirectCommandZeros` | The zeros of a device's indirect command buffers taken again where they cannot be (`Device::replay_indirect_command_zeros`) | every device (a public call's own check of its arguments) | `ours`: every indirect command buffer of a device names the same zeros, a Private block of 64 KiB | 1: `crates/metal2vulkan-runtime/src/indirect.rs (replay_indirect_command_zeros)` | `-` |
 | `HeapBufferPlace` | A heap buffer whose range leaves its heap (`Device::new_heap_buffer`) | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1: a placement heap of 1 MiB answers nil for a 4096-byte buffer at offset 1,047,552 | 1: `crates/metal2vulkan-runtime/src/buffer.rs (new_heap_buffer)` | `-` |
+| `BuffersOnlyBlock` | A heap placed in a block the consumer took for buffers alone (`Device::take_buffer_block`) | every device (a public call's own check of its arguments) | `ours`: the consumer said the block holds no heap; Metal's heaps have no such word | 1: `crates/metal2vulkan-runtime/src/memory.rs (check_heap)` | `-` |
 | `ManagedBlockPrivate` | A Managed buffer whose bytes are in a Private block (`Device::new_managed_buffer`) | every device (a public call's own check of its arguments) | `metal-documented`: a Managed buffer has a CPU-side copy: `MTLBuffer.h` gives its `contents` as "the data pointer of this buffer's shared copy", and `didModifyRange:` names the ranges "the CPU has modified" | 1: `crates/metal2vulkan-runtime/src/buffer.rs (placed_managed_buffer)` | `-` |
 | `ManagedCopyMissing` | A Managed buffer given no place for its device copy on a device that keeps one, where `Device::has_unified_memory` is false... | every device (a public call's own check of its arguments) | `ours`: Metal keeps a Managed buffer's second copy on a Mac with a discrete GPU; the consumer places it, as it places every buffer | 1: `crates/metal2vulkan-runtime/src/buffer.rs (placed_managed_buffer)` | `-` |
 | `ManagedCopyOnUnified` | A Managed buffer given a place for a device copy on a device that keeps none, where `Device::has_unified_memory` is true... | every device (a public call's own check of its arguments) | `ours`: on unified memory a Managed buffer is its bytes, as Metal keeps one copy of a Managed buffer on Apple silicon | 1: `crates/metal2vulkan-runtime/src/buffer.rs (placed_managed_buffer)` | `-` |
@@ -403,7 +406,7 @@ Each refusal's sites, with the function that builds it.
 - `feature::AddressSpace`: `crates/metal2vulkan-air/src/ir/types.rs (from_raw)`; `crates/metal2vulkan/src/memory/plan.rs (reprs)`
 - `feature::ModuleRecord`: `crates/metal2vulkan-air/src/bitcode/module.rs (function)`; `crates/metal2vulkan-air/src/bitcode/module.rs (global)`; `crates/metal2vulkan-air/src/bitcode/module.rs (record)`
 - `feature::Instruction`: `crates/metal2vulkan-air/src/bitcode/function.rs (refused)`
-- `feature::Type`: `crates/metal2vulkan-air/src/bitcode/types.rs (decode, 3 sites)`
+- `feature::Type`: `crates/metal2vulkan-air/src/canon/wide_integers.rs (refused)`
 - `feature::CallingConvention`: `crates/metal2vulkan-air/src/bitcode/function.rs (call)`; `crates/metal2vulkan-air/src/bitcode/module.rs (function)`
 - `feature::UnknownIntrinsic`: `crates/metal2vulkan-air/src/canon/mod.rs (post_check)`; `crates/metal2vulkan/src/lower/select.rs (route)`
 - `feature::AgxUnmodeled`: `crates/metal2vulkan/src/lower/simd/agx.rs (unmodeled)`
@@ -449,6 +452,8 @@ Each refusal's sites, with the function that builds it.
 - `feature::ClipDistance`: `crates/metal2vulkan/src/lower/mesh/mod.rs (select)`
 - `feature::DualSourceBlending`: `crates/metal2vulkan/src/metal/state.rs (blend_factor)`; `crates/metal2vulkan/src/pipeline/rotated_blend.rs (solve)`
 - `feature::Barycentrics`: `crates/metal2vulkan/src/device/metal.rs (unsupported_features)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (param)`
+- `feature::PerVertexValues`: `crates/metal2vulkan-air/src/abi/args.rs (attrs)`
+- `feature::CubeAtomics`: `crates/metal2vulkan-air/src/intrinsics/mod.rs (undecoded_feature)`
 - `feature::StencilExport`: `crates/metal2vulkan/src/lower/stage_io/plan.rs (stencil_export_refused)`
 - `feature::SampleRateShading`: `crates/metal2vulkan/src/pipeline/link/graphics.rs (sample_invocations, 3 sites)`
 - `feature::PullModelInterpolation`: `crates/metal2vulkan/src/lower/fragment/interpolate.rs (select, 2 sites)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (interpolant)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (interpolant_reads)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (reads_at_a_sample)`
@@ -530,6 +535,7 @@ Each refusal's sites, with the function that builds it.
 - `rt:Refusal::PlacedAlignment`: `crates/metal2vulkan-runtime/src/buffer.rs (object_place)`
 - `rt:Refusal::IndirectCommandZeros`: `crates/metal2vulkan-runtime/src/indirect.rs (replay_indirect_command_zeros)`
 - `rt:Refusal::HeapBufferPlace`: `crates/metal2vulkan-runtime/src/buffer.rs (new_heap_buffer)`
+- `rt:Refusal::BuffersOnlyBlock`: `crates/metal2vulkan-runtime/src/memory.rs (check_heap)`
 - `rt:Refusal::ManagedBlockPrivate`: `crates/metal2vulkan-runtime/src/buffer.rs (placed_managed_buffer)`
 - `rt:Refusal::ManagedCopyMissing`: `crates/metal2vulkan-runtime/src/buffer.rs (placed_managed_buffer)`
 - `rt:Refusal::ManagedCopyOnUnified`: `crates/metal2vulkan-runtime/src/buffer.rs (placed_managed_buffer)`

@@ -3187,6 +3187,22 @@ fn the_parts_of_a_selection_hold_each_case_once() {
     }
 }
 
+/// A run of a part that stopped goes on with that part's own cases.
+#[test]
+fn a_selection_goes_on_from_one_of_its_cases() {
+    use crate::run::{from_on, part_of};
+    let part = || part_of(crate::cases::all(), (2, 3));
+    let names = |cases: &[Box<dyn Case>]| -> Vec<String> {
+        cases.iter().map(|case| case.name().to_owned()).collect()
+    };
+    let whole = names(&part());
+    let rest = from_on(part(), &whole[4]).expect("a case of the part");
+    assert_eq!(names(&rest), whole[4..]);
+    let other = crate::cases::all()[0].name().to_owned();
+    let why = from_on(part(), &other).err().expect("a case of part 1");
+    assert!(why.contains("no case of the selection"), "{why}");
+}
+
 #[test]
 fn a_replay_records_how_many_cases_the_venue_lacks_a_feature_for() {
     let case = WordsCase::new("words", 2);
@@ -5276,6 +5292,10 @@ fn a_row_of_bytes_nothing_wrote_covers_any_of_them_and_dies_with_the_fault() {
     for ours in [0, 9, u32::MAX] {
         assert_eq!(against(&[answering(ours)], &row), Vec::new(), "{ours}");
     }
+    // Nor may `repeat` hold one run's bytes against another's there, as it does at any other row's site.
+    assert!(row[0].answer_may_change());
+    let named = rows("a card", "divergent", answer, gap).unwrap();
+    assert!(!named[0].answer_may_change());
 
     // The right bytes: the row must go.
     let found = against(&[answering(7)], &row);
@@ -6654,7 +6674,7 @@ fn the_default_sampler_words_are_the_words_they_always_were() {
     assert_eq!(SamplerSpec::new().for_argument_buffer().words(), seven);
 }
 
-/// Each of the eight fields added to [`crate::case::SamplerSpec`] fingerprints apart from every
+/// Each of the seven fields added to [`crate::case::SamplerSpec`] fingerprints apart from every
 /// other and from `supportArgumentBuffers`.
 ///
 /// `supportArgumentBuffers` writes a bare `1`, so an added field writing its raw ordinal would
@@ -6664,9 +6684,7 @@ fn the_default_sampler_words_are_the_words_they_always_were() {
 #[test]
 fn the_tagged_sampler_words_tell_every_field_apart() {
     use crate::case::SamplerSpec;
-    use metal2vulkan::metal::{
-        CompareFunction, SamplerAddressMode, SamplerMipFilter, SamplerReductionMode,
-    };
+    use metal2vulkan::metal::{CompareFunction, SamplerAddressMode, SamplerMipFilter};
     use std::collections::BTreeSet;
 
     let mut specs = vec![SamplerSpec::new(), SamplerSpec::new().for_argument_buffer()];
@@ -6691,18 +6709,12 @@ fn the_tagged_sampler_words_tell_every_field_apart() {
     let mut one = SamplerSpec::new();
     one.compare_function = CompareFunction::Less;
     specs.push(one);
-    let mut one = SamplerSpec::new();
-    one.reduction_mode = SamplerReductionMode::Minimum;
-    specs.push(one);
-    let mut one = SamplerSpec::new();
-    one.lod_bias = 1.0;
-    specs.push(one);
 
     let words: BTreeSet<Vec<u8>> = specs.iter().map(SamplerSpec::words).collect();
     assert_eq!(
         words.len(),
         specs.len(),
-        "two of the eleven states fingerprint alike"
+        "two of the nine states fingerprint alike"
     );
     // A clamp fingerprints as its bits, so a signed zero and a NaN are each their own input
     // rather than values a float comparison would fold into the default or into each other.
